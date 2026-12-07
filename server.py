@@ -3927,12 +3927,13 @@ async def jnj_diag():
         "recent_openai_failures": _openai_failure_count_recent(),
         "failure_threshold": _OPENAI_FAILURE_THRESHOLD,
         "python_version": _sys.version.split()[0],
-        "build_id": "2026-12-07-v26.22.1-rate-limit-zip",
+        "build_id": "2026-12-07-v26.23.0-photo-links",
         "ai_provider": AI_PROVIDER,
         "has_perplexity_key": bool(_PPLX_KEY),
         "pplx_model_big": _PPLX_MODEL_BIG if _PPLX_KEY else "",
         "pplx_model_small": _PPLX_MODEL_SMALL if _PPLX_KEY else "",
         "bnb_drive_configured": bnb_drive_configured(),
+        "bnb_photo_store": bnb_store_info(),
     })
 
 
@@ -5029,6 +5030,132 @@ async def bnb_test_links(urls: List[str]) -> List[str]:
     return bad
 
 
+# ---------------- v26.23.0: Drop N Copy holds the BNB photos itself ----------------
+# RainWorx needs every Image column to be a public web link to the photo.
+# Instead of Google Drive, Drop N Copy can keep each sale's photos on a
+# Render storage disk and hand out links like
+#     https://dropncopy.com/p/2026-12-07-m-sale-Xk3f9QpL2a/2731-1.jpg
+# The random part of the folder name means nobody can guess other sales.
+# Photos are deleted automatically after BNB_PHOTO_DAYS (default 90 days).
+# Turn on by adding a Render disk mounted at /var/data and setting
+#     BNB_PHOTO_DIR = /var/data/bnb-photos
+# If BNB_PHOTO_DIR is not set, nothing changes (Drive or file names, as before).
+import secrets as _secrets
+
+BNB_PHOTO_DIR = (os.environ.get("BNB_PHOTO_DIR") or "").strip()
+try:
+    BNB_PHOTO_DAYS = max(1, int(os.environ.get("BNB_PHOTO_DAYS") or "90"))
+except ValueError:
+    BNB_PHOTO_DAYS = 90
+PUBLIC_BASE_URL = (os.environ.get("PUBLIC_BASE_URL") or "https://dropncopy.com").strip().rstrip("/")
+_BNB_FOLDER_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{5,120}$")
+_BNB_FILE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,120}\.(jpe?g|png|webp|gif)$", re.I)
+_bnb_last_cleanup = 0.0
+
+
+def _bnb_on_real_disk(path: str) -> bool:
+    """True when the folder sits on a mounted disk (not the temporary
+    server storage that is wiped on every restart)."""
+    if (os.environ.get("BNB_PHOTO_ALLOW_ANY_DIR") or "") == "1":
+        return True  # local testing only
+    p = os.path.abspath(path)
+    while p and p != "/":
+        if os.path.ismount(p):
+            return True
+        p = os.path.dirname(p)
+    return False
+
+
+def bnb_store_configured() -> bool:
+    if not BNB_PHOTO_DIR or not _bnb_on_real_disk(BNB_PHOTO_DIR):
+        return False
+    try:
+        os.makedirs(BNB_PHOTO_DIR, exist_ok=True)
+        return os.access(BNB_PHOTO_DIR, os.W_OK)
+    except Exception:
+        return False
+
+
+def bnb_store_cleanup(force: bool = False) -> int:
+    """Delete sale photo folders older than BNB_PHOTO_DAYS. Returns how many."""
+    global _bnb_last_cleanup
+    if not bnb_store_configured():
+        return 0
+    now = time.time()
+    if not force and now - _bnb_last_cleanup < 3600:
+        return 0
+    _bnb_last_cleanup = now
+    cutoff = now - BNB_PHOTO_DAYS * 86400
+    removed = 0
+    try:
+        for name in os.listdir(BNB_PHOTO_DIR):
+            path = os.path.join(BNB_PHOTO_DIR, name)
+            if not os.path.isdir(path):
+                continue
+            created = None
+            try:
+                with open(os.path.join(path, ".created")) as fh:
+                    created = float(fh.read().strip())
+            except Exception:
+                created = os.path.getmtime(path)
+            if created < cutoff:
+                shutil.rmtree(path, ignore_errors=True)
+                removed += 1
+                print(f"[bnb-store] deleted old photos: {name}", flush=True)
+    except Exception as e:
+        print(f"[bnb-store] cleanup error: {e}", flush=True)
+    return removed
+
+
+def bnb_store_info() -> Dict[str, Any]:
+    if BNB_PHOTO_DIR and not _bnb_on_real_disk(BNB_PHOTO_DIR):
+        return {"configured": False, "problem": "BNB_PHOTO_DIR is not on a Render disk"}
+    if not bnb_store_configured():
+        return {"configured": False}
+    try:
+        du = shutil.disk_usage(BNB_PHOTO_DIR)
+        sales = [n for n in os.listdir(BNB_PHOTO_DIR) if os.path.isdir(os.path.join(BNB_PHOTO_DIR, n))]
+        return {"configured": True, "days": BNB_PHOTO_DAYS, "sales": len(sales),
+                "free_gb": round(du.free / 1e9, 2), "total_gb": round(du.total / 1e9, 2)}
+    except Exception as e:
+        return {"configured": True, "error": str(e)[:120]}
+
+
+def bnb_store_save(sale_slug: str, pdir: str, files: List[str]) -> Tuple[str, Dict[str, str]]:
+    """Copy the renamed photos into a new random folder. Returns (folder, {file: link})."""
+    need = sum(os.path.getsize(os.path.join(pdir, fn)) for fn in files)
+    free = shutil.disk_usage(BNB_PHOTO_DIR).free
+    if free < need * 1.5 + 200 * 1024 * 1024:
+        raise RuntimeError(f"photo disk is almost full ({free / 1e9:.1f} GB free)")
+    stamp = datetime.now().strftime("%Y-%m-%d")
+    folder = f"{stamp}-{sale_slug[:60]}-{_secrets.token_urlsafe(9).replace('_', 'x').replace('-', 'y')}"
+    dest = os.path.join(BNB_PHOTO_DIR, folder)
+    os.makedirs(dest)
+    with open(os.path.join(dest, ".created"), "w") as fh:
+        fh.write(str(time.time()))
+    links: Dict[str, str] = {}
+    for fn in files:
+        if not _BNB_FILE_RE.match(fn):
+            continue
+        shutil.copyfile(os.path.join(pdir, fn), os.path.join(dest, fn))
+        links[fn] = f"{PUBLIC_BASE_URL}/p/{folder}/{fn}"
+    return folder, links
+
+
+@app.get("/p/{folder}/{name}")
+def bnb_public_photo(folder: str, name: str):
+    """Public photo link for RainWorx. Only serves real photo files from the
+    photo disk; anything else is a plain 404."""
+    if not bnb_store_configured() or not _BNB_FOLDER_RE.match(folder) or not _BNB_FILE_RE.match(name):
+        raise HTTPException(404, "Not found")
+    path = os.path.join(BNB_PHOTO_DIR, folder, name)
+    if not os.path.isfile(path):
+        raise HTTPException(404, "Not found")
+    ext = name.rsplit(".", 1)[-1].lower()
+    mt = {"jpg": "image/jpeg", "jpeg": "image/jpeg", "png": "image/png", "webp": "image/webp", "gif": "image/gif"}[ext]
+    return FileResponse(path, media_type=mt, headers={"Cache-Control": "public, max-age=86400"})
+
+
 @app.post("/api/bnb-zip")
 async def bnb_zip(
     sale_name: str = Form(""),
@@ -5160,7 +5287,40 @@ async def bnb_zip(
         all_files = [fn for fs in lot_files for fn in fs]
         link_note = ""
         include_photos = True
-        if bnb_drive_configured() and all_files:
+        store_err = ""
+        if bnb_store_configured() and all_files:
+            try:
+                await asyncio.to_thread(bnb_store_cleanup)
+                slug0 = re.sub(r"[^A-Za-z0-9]+", "-", sale["name"]).strip("-").lower() or "bnb-sale"
+                folder, links = await asyncio.to_thread(bnb_store_save, slug0, pdir, all_files)
+                bad = await bnb_test_links(list(links.values()))
+                for fs, row in zip(lot_files, rows):
+                    for i, fn in enumerate(fs, start=1):
+                        row[f"Image_{i}"] = links.get(fn, fn)
+                missing = [f for f in all_files if f not in links]
+                gone = (datetime.now() + timedelta(days=BNB_PHOTO_DAYS)).strftime("%m/%d/%Y")
+                if missing or bad:
+                    link_note = (f"PHOTO LINKS: {len(links)} photos saved on Drop N Copy. "
+                                 f"{len(missing)} could not be saved, {len(bad)} links did not open as images. "
+                                 f"Those rows still show a file name instead of a link. Photos are included in this ZIP.")
+                    for f in missing[:50]:
+                        check.append(f"photo could not be saved: {f}")
+                    for u in bad[:50]:
+                        check.append(f"photo link did not open: {u.rsplit('/', 1)[-1]}")
+                else:
+                    include_photos = False
+                    link_note = (f"PHOTO LINKS: all {len(links)} photos saved on Drop N Copy and every link "
+                                 f"was tested. They are deleted automatically on {gone} ({BNB_PHOTO_DAYS} days).")
+                print(f"[bnb-store] saved {len(links)} photos to {folder}; bad links {len(bad)}", flush=True)
+            except Exception as e:
+                store_err = str(e)[:160]
+                print(f"[bnb-store] failed: {e}", flush=True)
+                for fs, row in zip(lot_files, rows):
+                    for i, fn in enumerate(fs, start=1):
+                        row[f"Image_{i}"] = fn
+                link_note = (f"PHOTO LINKS NOT MADE: saving photos on Drop N Copy failed ({store_err}). "
+                             f"Photos are in this ZIP. Do not import this file until the links are added.")
+        elif bnb_drive_configured() and all_files:
             first, last = nums[0], nums[-1]
             folder = f"{sale['name']} {first}-{last} Lot Photos - BNB Import"
             try:
