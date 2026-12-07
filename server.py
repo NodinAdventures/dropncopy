@@ -3974,7 +3974,7 @@ async def jnj_diag():
         "recent_openai_failures": _openai_failure_count_recent(),
         "failure_threshold": _OPENAI_FAILURE_THRESHOLD,
         "python_version": _sys.version.split()[0],
-        "build_id": "2026-12-07-v26.24.3-small-card",
+        "build_id": "2026-12-07-v26.24.4-gapfill-limit",
         "ai_provider": AI_PROVIDER,
         "has_perplexity_key": bool(_PPLX_KEY),
         "pplx_model_big": _PPLX_MODEL_BIG if _PPLX_KEY else "",

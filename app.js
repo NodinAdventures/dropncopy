@@ -10,7 +10,7 @@
 const PASSWORD = "LunchTime";
 // Deploy marker — bump when shipping a new build. Visible in the footer so
 // you can verify the browser is running the latest code without opening devtools.
-const BUILD_ID = "2026-12-07-v26.24.3-small-card";
+const BUILD_ID = "2026-12-07-v26.24.4-gapfill-limit";
 
 // v24: capture EVERYTHING that happens during a build so we can see
 // silent failures. Wraps console.log/warn/error and fetch, and keeps
@@ -54,7 +54,7 @@ window.fetch = async (...args) => {
     throw err;
   }
 };
-jnjLog("BOOT", "v26.24.3 boot. BUILD_ID:", "2026-12-07-v26.24.3-small-card");
+jnjLog("BOOT", "v26.24.4 boot. BUILD_ID:", "2026-12-07-v26.24.4-gapfill-limit");
 const STORAGE_KEY = "retype_entries_v1";
 const AUTH_KEY = "retype_authed_v1";
 
@@ -1336,7 +1336,13 @@ async function bnbFillMissingDividers(allPhotoInfos, items, lookupFile, itemNumB
     if (!cur || cur.idx !== p._walk_idx) { cur = { idx: p._walk_idx, photos: [] }; groups.push(cur); }
     cur.photos.push(p);
   }
-  const toCheck = groups.filter(g => g.photos.length >= 2);
+  // v26.24.4: only check the biggest groups (a group holding two lots has
+  // extra photos), never more than 3 per missing card and never more than
+  // 12 calls, so a sale can't sit here for minutes.
+  const toCheck = groups.filter(g => g.photos.length >= 2)
+    .sort((a, b) => b.photos.length - a.photos.length)
+    .slice(0, Math.min(12, missing * 3));
+  const GAP_DEADLINE = Date.now() + 90000;
   jnjLog("GAP-FILL", `missing_dividers=${missing}`, `groups=${groups.length}`, `checking=${toCheck.length}`);
   if (statusEl) statusEl.textContent = `${missing} divider card${missing === 1 ? "" : "s"} missing - AI is finding where lots change…`;
 
@@ -1353,9 +1359,15 @@ async function bnbFillMissingDividers(allPhotoInfos, items, lookupFile, itemNumB
       if (!b) throw new Error("could not read photo " + sel[i].filename);
       fd.append("photos", b, `p${i + 1}.jpg`);
     }
-    const res = await fetch(BNB_SPLIT_URL, { method: "POST", body: fd });
-    if (!res.ok) throw new Error(`server error (${res.status})`);
-    const j = await res.json();
+    // v26.24.4: 45 second limit per call. If the AI is slow we skip it.
+    const ctl = new AbortController();
+    const tmr = setTimeout(() => ctl.abort(), 45000);
+    let j;
+    try {
+      const res = await fetch(BNB_SPLIT_URL, { method: "POST", body: fd, signal: ctl.signal });
+      if (!res.ok) throw new Error(`server error (${res.status})`);
+      j = await res.json();
+    } finally { clearTimeout(tmr); }
     for (const br of j.breaks || []) {
       const p = sel[br.photo - 1];
       if (p) found.push({ p, confidence: Number(br.confidence) || 0, reason: br.reason || "" });
@@ -1364,6 +1376,7 @@ async function bnbFillMissingDividers(allPhotoInfos, items, lookupFile, itemNumB
   let next = 0;
   const worker = async () => {
     while (next < toCheck.length) {
+      if (Date.now() > GAP_DEADLINE) { jnjLog("GAP-FILL-TIMEUP", `stopped after ${done}/${toCheck.length}`); break; }
       const g = toCheck[next++];
       try { await runOne(g); } catch (e) { failed++; jnjLog("GAP-FILL-FAIL", e && e.message); }
       done++;
@@ -2148,7 +2161,7 @@ try {
   const badge = document.createElement("div");
   badge.id = "buildIdBadge";
   badge.style.cssText = "position:fixed;bottom:8px;right:8px;z-index:9998;background:rgba(0,0,0,0.75);color:#7fff9f;padding:6px 10px;border-radius:6px;font-size:11px;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-weight:600;letter-spacing:0.02em;pointer-events:none;box-shadow:0 2px 8px rgba(0,0,0,0.3);";
-  badge.textContent = `v26.24.3 · ${BUILD_ID}`;
+  badge.textContent = `v26.24.4 · ${BUILD_ID}`;
   // v24: clicking the badge opens the debug log overlay — same as the error
   // banner button, but lets the user check the log even when things went
   // "fine" (e.g. build ran but nothing happened afterward).
@@ -2213,11 +2226,11 @@ try {
       const b = Number(j.key_b_active_builds || 0);
       const lbOn = Boolean(j.load_balancer_enabled);
       if (j.ai_provider === "perplexity") {
-        badge.textContent = `v26.24.3 · Perplexity AI · A:${a}`;
+        badge.textContent = `v26.24.4 · Perplexity AI · A:${a}`;
       } else if (lbOn) {
-        badge.textContent = `v26.24.3 · OpenAI · A:${a} B:${b}`;
+        badge.textContent = `v26.24.4 · OpenAI · A:${a} B:${b}`;
       } else {
-        badge.textContent = `v26.24.3 · OpenAI · A:${a} (single key)`;
+        badge.textContent = `v26.24.4 · OpenAI · A:${a} (single key)`;
       }
     } catch {}
   }
