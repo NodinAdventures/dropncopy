@@ -176,6 +176,20 @@ except Exception:
     _SMALL_CARD_MAX_SAT = 25.0
 
 
+def _is_gray_photo(raw_bytes: bytes) -> bool:
+    """v26.26.0: True when the photo has almost no color, like a divider
+    card shot (black and white card on a gray table). Cheap: 160px."""
+    try:
+        with Image.open(io.BytesIO(raw_bytes)) as img:
+            t = img.convert("RGB")
+            t.thumbnail((160, 160))
+            sat = float(np.array(t.convert("HSV"))[..., 1].mean())
+            t.close()
+        return sat < _SMALL_CARD_MAX_SAT
+    except Exception:
+        return False
+
+
 def detect_divider_qr(raw_bytes: bytes) -> bool:
     """Return True if this photo contains the printable DIVIDER card.
 
@@ -3802,6 +3816,9 @@ async def jnj_match_photos(
             # is a divider. Skip pixel scoring AND the AI call entirely,
             # slam divider_score to 1000 so the client picks it every time.
             has_divider_qr = detect_divider_qr(raw)
+            # v26.26.0: gray photo with no readable QR = "maybe a card".
+            # The browser asks the AI to look at just these photos.
+            qr_question = (not has_divider_qr) and _is_gray_photo(raw)
             divider_score = compute_divider_score(raw)
             if has_divider_qr:
                 divider_score = 1000.0
@@ -3900,6 +3917,7 @@ async def jnj_match_photos(
                 # comparison, no per-sheet limit. This lets Dave shoot MORE
                 # divider cards than the sheet has items and still be right.
                 "has_divider_qr": has_divider_qr,
+                "qr_question": qr_question,
                 # ai_thumb_b64 is only sent back for 'maybe' photos to keep
                 # response size down. Client uses it to do a neighbor-check
                 # call to /api/jnj-resolve-maybe.
@@ -3986,7 +4004,7 @@ async def jnj_diag():
         "recent_openai_failures": _openai_failure_count_recent(),
         "failure_threshold": _OPENAI_FAILURE_THRESHOLD,
         "python_version": _sys.version.split()[0],
-        "build_id": "2026-12-07-v26.25.1-blurry-card",
+        "build_id": "2026-12-07-v26.26.0-ai-card-look",
         "ai_provider": AI_PROVIDER,
         "has_perplexity_key": bool(_PPLX_KEY),
         "pplx_model_big": _PPLX_MODEL_BIG if _PPLX_KEY else "",
@@ -4923,6 +4941,92 @@ async def bnb_check(
 # (the photos between two cards, in order) plus the next few lot
 # descriptions. The AI says where a different item starts. It never removes
 # or reorders photos; the browser decides which breaks to use and flags them.
+_BNB_CARD_PROMPT = (
+    "These photos come from an auction intake. Photos are taken IN ORDER, lot by lot, following the "
+    "sheet. Between lots the photographer shoots a DIVIDER CARD: a small white printed card with one "
+    "black QR code on it, often inside a clear plastic sleeve, lying on a gray table or against a wall. "
+    "A divider card photo shows ONLY the card and the background, with no item for sale. It may be "
+    "blurry, tilted, far away or have glare. Ignore any watermark text like 'BNB ONLINE AUCTION - FREMONT'.\n"
+    "A photo of an ITEM that happens to have a QR code, barcode or label on it is NOT a divider card. "
+    "Boxes, papers, signs, books and electronics are NOT divider cards.\n"
+    "Each CASE below has the QUESTION photo, plus the photo taken just BEFORE it and just AFTER it when "
+    "there is one, and the sheet descriptions of the lot being photographed and the next lot. Use "
+    "everything: a divider card usually sits where the item changes from the current lot to the next "
+    "lot. But the QUESTION photo itself must look like a divider card to say yes.\n"
+    "Reply with JSON only: {\"cases\": [{\"case\": <number>, \"is_card\": true or false, "
+    "\"confidence\": <0-100>, \"reason\": \"<few words>\"}]}."
+)
+
+
+@app.post("/api/bnb-is-card")
+async def bnb_is_card(
+    cases_json: str = Form(...),
+    photos: List[UploadFile] = File([]),
+):
+    """v26.26.0: the AI looks at a photo whose QR code did not scan, with the
+    photos next to it and the lot descriptions, and says if it is a divider
+    card. cases_json: [{"parts": ["before","question","after"], "lot_now":
+    {"lot","description"}, "lot_next": {...}}]; photos are sent in the same
+    order as the parts, case after case."""
+    try:
+        cases = json.loads(cases_json)
+        if not isinstance(cases, list):
+            raise ValueError("cases_json must be a list")
+    except Exception as e:
+        raise HTTPException(400, f"bad cases_json: {e}")
+    if not _AI_KEY:
+        raise HTTPException(503, "No AI key is set on the server.")
+    cases = cases[:5]
+    content: List[Dict[str, Any]] = [{"type": "text", "text": _BNB_CARD_PROMPT}]
+    pi = 0
+    used = 0
+    for ci, c in enumerate(cases, start=1):
+        parts = [x for x in (c.get("parts") or []) if x in ("before", "question", "after")][:3]
+        if "question" not in parts or pi + len(parts) > len(photos):
+            break
+        now = c.get("lot_now") or {}
+        nxt = c.get("lot_next") or {}
+        txt = f"CASE {ci}. Lot being photographed: LOT {now.get('lot', '')}: {str(now.get('description', ''))[:200]}."
+        if nxt:
+            txt += f" Next lot on the sheet: LOT {nxt.get('lot', '')}: {str(nxt.get('description', ''))[:200]}."
+        content.append({"type": "text", "text": txt})
+        for part in parts:
+            pb, mt = _bnb_shrink_for_check(await photos[pi].read(), max_side=512)
+            pi += 1
+            b64 = base64.standard_b64encode(pb).decode("utf-8")
+            label = {"before": "photo BEFORE", "question": "QUESTION photo", "after": "photo AFTER"}[part]
+            content.append({"type": "text", "text": f"CASE {ci} {label}"})
+            content.append({"type": "image_url", "image_url": {"url": f"data:{mt};base64,{b64}", "detail": "low"}})
+        used = ci
+    if not used:
+        return JSONResponse({"cases": []})
+    async with bind_client_for_build():
+        resp = await _openai_with_retry(
+            lambda: _current_client.get().chat.completions.create(
+                model="gpt-4o",
+                messages=[{"role": "user", "content": content}],
+                max_tokens=700,
+                response_format={"type": "json_object"},
+            ),
+            op_name="bnb_is_card",
+        )
+    out = _bnb_check_parse(resp.choices[0].message.content or "")
+    res: List[Dict[str, Any]] = []
+    seen = set()
+    for c in out.get("cases") or []:
+        try:
+            n = int(c.get("case"))
+            conf = max(0, min(100, int(float(c.get("confidence", 0)))))
+        except Exception:
+            continue
+        if 1 <= n <= used and n not in seen:
+            seen.add(n)
+            v = c.get("is_card")
+            res.append({"case": n, "is_card": (v is True) or (str(v).strip().lower() == "true"),
+                        "confidence": conf, "reason": str(c.get("reason") or "")[:120]})
+    return JSONResponse({"cases": res})
+
+
 _BNB_SPLIT_PROMPT = (
     "These photos were taken IN ORDER at an auction intake. A printed divider card is supposed to be "
     "photographed between lots, but some cards were forgotten, so this run of photos may show MORE THAN "

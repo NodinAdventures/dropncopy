@@ -10,7 +10,7 @@
 const PASSWORD = "LunchTime";
 // Deploy marker — bump when shipping a new build. Visible in the footer so
 // you can verify the browser is running the latest code without opening devtools.
-const BUILD_ID = "2026-12-07-v26.25.1-blurry-card";
+const BUILD_ID = "2026-12-07-v26.26.0-ai-card-look";
 
 // v24: capture EVERYTHING that happens during a build so we can see
 // silent failures. Wraps console.log/warn/error and fetch, and keeps
@@ -54,7 +54,7 @@ window.fetch = async (...args) => {
     throw err;
   }
 };
-jnjLog("BOOT", "v26.25.1 boot. BUILD_ID:", "2026-12-07-v26.25.1-blurry-card");
+jnjLog("BOOT", "v26.26.0 boot. BUILD_ID:", "2026-12-07-v26.26.0-ai-card-look");
 const STORAGE_KEY = "retype_entries_v1";
 const AUTH_KEY = "retype_authed_v1";
 
@@ -103,6 +103,9 @@ const JNJ_ZIP_URL = "__PORT_5000__".startsWith("__")
 const BNB_CHECK_URL = "__PORT_5000__".startsWith("__")
   ? "/api/bnb-check"
   : "__PORT_5000__/api/bnb-check";
+const BNB_CARD_URL = "__PORT_5000__".startsWith("__")
+  ? "/api/bnb-is-card"
+  : "__PORT_5000__/api/bnb-is-card";
 const BNB_SPLIT_URL = "__PORT_5000__".startsWith("__")
   ? "/api/bnb-split-gaps"
   : "__PORT_5000__/api/bnb-split-gaps";
@@ -1281,7 +1284,7 @@ function bnbPaintAiFlags(it, card) {
   if (!card) card = jnjItemsList.querySelector(`.jnj-item-card[data-row-key="${CSS.escape(it._row_key || "")}"]`);
   if (!card) return;
   card.querySelectorAll(".bnb-ai-flag").forEach(n => n.remove());
-  const notes = [...(it._ai_split || []), ...(it._ai_check || [])];
+  const notes = [...(it._ai_card_note || []), ...(it._ai_split || []), ...(it._ai_check || [])];
   card.classList.toggle("bnb-ai-flagged", notes.length > 0);
   if (!notes.length) return;
   const box = document.createElement("div");
@@ -1322,6 +1325,121 @@ async function bnbShrinkPhoto(info, maxSide = 768) {
    exact order they were taken; nothing is removed or merged. Both lots on
    each side of an AI break get an orange note so they can be checked.
    If the counts already match, this does nothing at all. */
+/* ---- v26.26.0: AI LOOKS AT PHOTOS WHOSE QR DID NOT SCAN ----
+   The server marks gray photos with no readable QR as qr_question. For each
+   one the AI sees the photo before, the photo, the photo after, and the
+   descriptions of the lot being shot and the next lot. Only answers with
+   confidence 85+ count as a divider card. Photos are never removed. */
+async function bnbAiLookAtCards(allPhotoInfos, items, dividerSet, files, statusEl) {
+  const qIdx = [];
+  for (let i = 0; i < allPhotoInfos.length; i++) {
+    const p = allPhotoInfos[i];
+    if (p.qr_question === true && !dividerSet.has(i) && p.match_kind === "none") qIdx.push(i);
+  }
+  if (!qIdx.length || !items.length) return [];
+  const byName = new Map();
+  for (const f of files || []) {
+    if (!f || !f.name) continue;
+    byName.set(f.name, f); byName.set(f.name.toLowerCase(), f);
+    const leaf = f.name.split("/").pop(); byName.set(leaf, f); byName.set(leaf.toLowerCase(), f);
+  }
+  const fileOf = (p) => {
+    const n = p.filename || ""; const leaf = n.split("/").pop();
+    return byName.get(n) || byName.get(n.toLowerCase()) || byName.get(leaf) || byName.get(leaf.toLowerCase()) || null;
+  };
+  // Where would each photo land with the cards we already have?
+  const lotAt = new Array(allPhotoInfos.length).fill(0);
+  { let cur = 0, got = false;
+    for (let i = 0; i < allPhotoInfos.length; i++) {
+      if (dividerSet.has(i)) { if (got && cur + 1 < items.length) { cur++; got = false; } }
+      else if (allPhotoInfos[i].match_kind === "none") got = true;
+      lotAt[i] = cur;
+    } }
+  // Only run when something looks off, so good sales stay fast:
+  //  - fewer photo groups than lots (a card was missed), or
+  //  - a lot with ONE gray photo, or a gray photo next to a card.
+  const grpSize = new Map();
+  for (let i = 0; i < allPhotoInfos.length; i++) {
+    if (dividerSet.has(i) || allPhotoInfos[i].match_kind !== "none") continue;
+    grpSize.set(lotAt[i], (grpSize.get(lotAt[i]) || 0) + 1);
+  }
+  const samePics = items.filter(it => /SAME\s*PICS?/i.test(it.description || "")).length;
+  const missing = (items.length - samePics) - grpSize.size;
+  if (missing <= 0) {
+    // Also gray photos right next to a card that did scan (a card shot
+    // twice where one shot did not read ends up inside a lot).
+    const lonely = qIdx.filter(i => grpSize.get(lotAt[i]) === 1 || dividerSet.has(i - 1) || dividerSet.has(i + 1));
+    if (!lonely.length) { jnjLog("AI-CARD", `skipped: counts match (${grpSize.size} groups, ${items.length} lots) and no gray photos next to a card`); return []; }
+    qIdx.length = 0; qIdx.push(...lonely);
+  }
+  const lotInfo = (k) => items[k] ? { lot: items[k].item_num, description: items[k].description || "" } : null;
+  jnjLog("AI-CARD", `missing_cards=${Math.max(0, missing)}`, `checking ${qIdx.length} photo(s) whose QR did not scan`);
+  if (statusEl) statusEl.textContent = `AI is looking at ${qIdx.length} photo${qIdx.length === 1 ? "" : "s"} that might be a divider card…`;
+  const batches = [];
+  for (let i = 0; i < qIdx.length; i += 4) batches.push(qIdx.slice(i, i + 4));
+  const accepted = [];
+  const deadline = Date.now() + 120000;
+  let done = 0;
+  const runBatch = async (batch) => {
+    const fd = new FormData();
+    const cases = [];
+    for (const i of batch) {
+      const parts = [];
+      const blobs = [];
+      const add = async (j, tag) => {
+        const p = allPhotoInfos[j];
+        if (!p) return;
+        const b = await bnbShrinkPhoto({ file: fileOf(p), thumb: p.thumb_data_url }, 512);
+        if (!b) return;
+        blobs.push([b, `${tag}${j}.jpg`]);
+        parts.push(tag);
+      };
+      if (i > 0) await add(i - 1, "before");
+      await add(i, "question");
+      if (!parts.includes("question")) continue;
+      if (i + 1 < allPhotoInfos.length) await add(i + 1, "after");
+      for (const [b, n] of blobs) fd.append("photos", b, n);
+      const k = lotAt[i];
+      cases.push({ index: i, parts, lot_now: lotInfo(k), lot_next: lotInfo(k + 1) });
+    }
+    if (!cases.length) return;
+    fd.append("cases_json", JSON.stringify(cases.map(c => ({ parts: c.parts, lot_now: c.lot_now, lot_next: c.lot_next }))));
+    const ctl = new AbortController();
+    const tmr = setTimeout(() => ctl.abort(), 45000);
+    try {
+      const res = await fetch(BNB_CARD_URL, { method: "POST", body: fd, signal: ctl.signal });
+      if (!res.ok) throw new Error(`server error (${res.status})`);
+      const j = await res.json();
+      for (const r of j.cases || []) {
+        const c = cases[r.case - 1];
+        if (!c) continue;
+        const p = allPhotoInfos[c.index];
+        jnjLog("AI-CARD", `${p.filename}: is_card=${r.is_card} confidence=${r.confidence} ${r.reason || ""}`);
+        if (r.is_card === true && Number(r.confidence) >= 85) {
+          accepted.push({ index: c.index, filename: p.filename, reason: r.reason || "" });
+        }
+      }
+    } finally { clearTimeout(tmr); }
+  };
+  const worker = async () => {
+    while (batches.length) {
+      if (Date.now() > deadline) { jnjLog("AI-CARD", "time limit reached, stopped early"); return; }
+      const b = batches.shift();
+      try { await runBatch(b); } catch (e) { jnjLog("AI-CARD-FAIL", e && e.message); }
+      done += b.length;
+      if (statusEl) statusEl.textContent = `AI is looking at photos that might be a divider card… ${Math.min(done, qIdx.length)}/${qIdx.length}`;
+    }
+  };
+  await Promise.all([worker(), worker(), worker()]);
+  accepted.sort((a, b) => a.index - b.index);
+  for (const a of accepted) {
+    dividerSet.add(a.index);
+    allPhotoInfos[a.index]._ai_card = true;
+  }
+  jnjLog("AI-CARD", `AI found ${accepted.length} divider card(s): [${accepted.map(a => a.filename).join(", ")}]`);
+  return accepted;
+}
+
 async function bnbFillMissingDividers(allPhotoInfos, items, lookupFile, itemNumByIndex, rowKeyByIndex, statusEl) {
   const itemPh = allPhotoInfos.filter(p => p.match_kind === "order" && typeof p._walk_idx === "number");
   if (!itemPh.length || !items.length) return null;
@@ -1341,7 +1459,7 @@ async function bnbFillMissingDividers(allPhotoInfos, items, lookupFile, itemNumB
   // 12 calls, so a sale can't sit here for minutes.
   const toCheck = groups.filter(g => g.photos.length >= 2)
     .sort((a, b) => b.photos.length - a.photos.length)
-    .slice(0, Math.min(12, missing * 3));
+    .slice(0, Math.min(12, Math.max(6, missing * 4)));
   const GAP_DEADLINE = Date.now() + 90000;
   jnjLog("GAP-FILL", `missing_dividers=${missing}`, `groups=${groups.length}`, `checking=${toCheck.length}`);
   if (statusEl) statusEl.textContent = `${missing} divider card${missing === 1 ? "" : "s"} missing - AI is finding where lots change…`;
@@ -1471,13 +1589,17 @@ async function bnbAutoFixShift(st, run, photoNotes) {
   const items = st.items;
   const ia = items.indexOf(run[0]);
   const ib = items.indexOf(run[run.length - 1]);
-  if (ia < 0 || ib < ia) return null;
+  if (ia < 0 || ib < ia) return { skip: "could not find the lots" };
   const ph = (k) => (st.itemPhotos[items[k]._row_key] || []);
   // Safety: every lot from one before to one after must already have photos
   // and must not be a SAME PICS lot, or we leave it alone.
+  // v26.25.2: the lot right AFTER the run may be empty. That is exactly what
+  // a missed card looks like: every lot slides one early and the last lot
+  // ends up with no photos. Before, that empty lot stopped the fix.
+  const skip = (why) => { jnjLog("AUTO-FIX", `skip: ${why}`); return { skip: why }; };
   for (let k = Math.max(0, ia - 1); k <= Math.min(items.length - 1, ib + 1); k++) {
-    if (/SAME\s*PICS?/i.test(items[k].description || "")) { jnjLog("AUTO-FIX", `skip: SAME PICS lot ${items[k].item_num}`); return null; }
-    if (!ph(k).length) { jnjLog("AUTO-FIX", `skip: lot ${items[k].item_num} has no photos`); return null; }
+    if (/SAME\s*PICS?/i.test(items[k].description || "")) return skip(`lot ${items[k].item_num} is a SAME PICS lot`);
+    if (!ph(k).length && k !== ib + 1) return skip(`lot ${items[k].item_num} has no photos`);
   }
   // Ask: does lot k's first photo match lot k-1, or lot k+1?
   const fd = new FormData();
@@ -1494,7 +1616,7 @@ async function bnbAutoFixShift(st, run, photoNotes) {
       fd.append("photos", blob, `${sent.length}.jpg`);
     }
   }
-  if (sent.length < 2) return null;
+  if (sent.length < 2) return skip("not enough photos to test");
   fd.append("rows_json", JSON.stringify(sent));
   const out = await bnbPostCheck(fd);
   const bad = new Set((out.flags || []).filter(f => f.kind === "photo").map(f => f.row_key));
@@ -1508,9 +1630,9 @@ async function bnbAutoFixShift(st, run, photoNotes) {
   let d = 0;
   if (plus >= 2 && plus >= Math.ceil(nP * 0.6) && minus <= 1 && plus > minus) d = 1;
   else if (minus >= 2 && minus >= Math.ceil(nM * 0.6) && plus <= 1 && minus > plus) d = -1;
-  if (!d) return null;
-  if (d === 1 && ib + 1 >= items.length) return null;   // nowhere to slide to
-  if (d === -1 && ia - 1 < 0) return null;
+  if (!d) return skip(`AI was not sure which way (photo matched next lot ${plus} of ${nP}, lot before ${minus} of ${nM})`);
+  if (d === 1 && ib + 1 >= items.length) return skip("the shift runs past the last lot");
+  if (d === -1 && ia - 1 < 0) return skip("the shift starts at the first lot");
 
   const old = new Map();
   for (let k = Math.max(0, ia - 1); k <= Math.min(items.length - 1, ib + 1); k++) old.set(k, ph(k).slice());
@@ -1544,7 +1666,7 @@ async function bnbAutoFixShift(st, run, photoNotes) {
   const keys = [...old.keys()].sort((a, b) => a - b);
   const before = keys.flatMap(k => old.get(k)).join("\n");
   const after = keys.flatMap(k => neu.get(k)).join("\n");
-  if (before !== after) { jnjLog("AUTO-FIX", "skip: order check failed"); return null; }
+  if (before !== after) return skip("order check failed");
 
   const lo = keys[0], hi = keys[keys.length - 1];
   for (const k of keys) {
@@ -1696,19 +1818,19 @@ async function bnbRunAiCheck() {
     try { res = await bnbAutoFixShift(st, r, photoNotes); }
     catch (e) { jnjLog("AUTO-FIX", `failed at lot ${r[0].item_num}: ${e && e.message}`); }
     if (!stillCurrent()) return;
-    if (res) fixed.push(res); else warnOnly.push(r);
+    if (res && !res.skip) fixed.push(res); else { r._why = (res && res.skip) || "the AI check could not finish"; warnOnly.push(r); }
   }
   for (const r of warnOnly) {
     const first = r[0];
     first._ai_check = first._ai_check || [];
-    first._ai_check.unshift(`Photos look shifted starting here (${r.length} lots in a row don't match). A divider card is probably missing just before lot ${first.item_num}. The AI was not sure how to fix it, so nothing was moved.`);
+    first._ai_check.unshift(`Photos look shifted starting here (${r.length} lots in a row don't match). A divider card is probably missing just before lot ${first.item_num}. Nothing was moved because ${r._why}.`);
     bnbPaintAiFlags(first);
   }
   if (fixed.length) jnjRenderPreview();
   if (shifted.length) {
     const lines = [];
     for (const f of fixed) lines.push(f.summary);
-    for (const r of warnOnly) lines.push(`Photos look shifted starting at lot ${r[0].item_num} (${r.length} lots in a row, through lot ${r[r.length - 1].item_num}). The AI was not sure how to fix it, so nothing was moved there - drag the photos to fix.`);
+    for (const r of warnOnly) lines.push(`Photos look shifted starting at lot ${r[0].item_num} (${r.length} lots in a row, through lot ${r[r.length - 1].item_num}). Nothing was moved there because ${r._why} - drag the photos to fix.`);
     jnjShowPhotoNotice(lines.join(" "));
     jnjLog("AI-CHECK", `shifted runs: fixed=${fixed.length} warn=${warnOnly.length} | ${lines.join(" | ")}`);
   }
@@ -2325,7 +2447,7 @@ try {
   const badge = document.createElement("div");
   badge.id = "buildIdBadge";
   badge.style.cssText = "position:fixed;bottom:8px;right:8px;z-index:9998;background:rgba(0,0,0,0.75);color:#7fff9f;padding:6px 10px;border-radius:6px;font-size:11px;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-weight:600;letter-spacing:0.02em;pointer-events:none;box-shadow:0 2px 8px rgba(0,0,0,0.3);";
-  badge.textContent = `v26.25.1 · ${BUILD_ID}`;
+  badge.textContent = `v26.26.0 · ${BUILD_ID}`;
   // v24: clicking the badge opens the debug log overlay — same as the error
   // banner button, but lets the user check the log even when things went
   // "fine" (e.g. build ran but nothing happened afterward).
@@ -2390,11 +2512,11 @@ try {
       const b = Number(j.key_b_active_builds || 0);
       const lbOn = Boolean(j.load_balancer_enabled);
       if (j.ai_provider === "perplexity") {
-        badge.textContent = `v26.25.1 · Perplexity AI · A:${a}`;
+        badge.textContent = `v26.26.0 · Perplexity AI · A:${a}`;
       } else if (lbOn) {
-        badge.textContent = `v26.25.1 · OpenAI · A:${a} B:${b}`;
+        badge.textContent = `v26.26.0 · OpenAI · A:${a} B:${b}`;
       } else {
-        badge.textContent = `v26.25.1 · OpenAI · A:${a} (single key)`;
+        badge.textContent = `v26.26.0 · OpenAI · A:${a} (single key)`;
       }
     } catch {}
   }
@@ -3134,6 +3256,16 @@ async function jnjHandleFiles(input) {
       jnjLog("QR-DETECT-WARN", `${missingField.length} photos missing has_divider_qr field (backend may be out of date). Files: [${missingField.slice(0, 5).map(p => p.filename).join(", ")}${missingField.length > 5 ? ", ..." : ""}]`);
     }
 
+    // v26.26.0: photos that might be a card but whose QR did not scan.
+    // The AI looks at each one with the photos next to it and the lot
+    // descriptions. Only very sure answers become divider cards.
+    let aiCards = [];
+    try {
+      aiCards = await bnbAiLookAtCards(allPhotoInfos, items, dividerSet, photos, statusEl);
+    } catch (e) {
+      jnjLog("AI-CARD-ERROR", e && e.message);
+    }
+
     // Now the cursor walk uses dividerSet instead of is_blank.
     // v25.6: still collapses consecutive dividers and only advances if the
     // current item has already received at least one photo, so a leading
@@ -3221,6 +3353,21 @@ async function jnjHandleFiles(input) {
       gapFill = await bnbFillMissingDividers(allPhotoInfos, items, lookupFile, itemNumByIndex, rowKeyByIndex, statusEl);
     } catch (e) {
       jnjLog("GAP-FILL-ERROR", e && e.message);
+    }
+    // v26.26.0: orange note on the lot that starts after each AI card.
+    for (const it of items) delete it._ai_card_note;
+    for (const c of aiCards) {
+      for (let j = c.index + 1; j < allPhotoInfos.length; j++) {
+        const q = allPhotoInfos[j];
+        const idx = typeof q._final_idx === "number" ? q._final_idx : q._walk_idx;
+        if (typeof idx !== "number" || dividerSet.has(j)) continue;
+        const it = items[idx];
+        if (it) {
+          it._ai_card_note = it._ai_card_note || [];
+          it._ai_card_note.push(`The QR code on photo ${c.filename} did not scan, so the AI looked at it and the photos next to it and decided it is a divider card${c.reason ? ` (${c.reason})` : ""}. Check that this lot starts in the right place.`);
+        }
+        break;
+      }
     }
     const photoMap = new Map();
     let fileMissCount = 0;
