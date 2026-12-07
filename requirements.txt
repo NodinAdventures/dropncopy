@@ -8,3 +8,6 @@ pillow>=10.0
 # No system libs needed, works on Render's default Python container.
 opencv-contrib-python-headless>=4.8
 numpy>=1.24
+
+# v26.21.0: httpx is no longer bundled with the openai package; BNB sale list + Drive upload need it.
+httpx>=0.27
