@@ -10,7 +10,7 @@
 const PASSWORD = "LunchTime";
 // Deploy marker — bump when shipping a new build. Visible in the footer so
 // you can verify the browser is running the latest code without opening devtools.
-const BUILD_ID = "2026-09-24-v26.17.24-no-screen-block";
+const BUILD_ID = "2026-11-11-v26.20.0-retype-plus-bnb";
 
 // v24: capture EVERYTHING that happens during a build so we can see
 // silent failures. Wraps console.log/warn/error and fetch, and keeps
@@ -54,7 +54,7 @@ window.fetch = async (...args) => {
     throw err;
   }
 };
-jnjLog("BOOT", "v26.17.24 boot. BUILD_ID:", "2026-09-24-v26.17.24-no-screen-block");
+jnjLog("BOOT", "v26.20.0 boot. BUILD_ID:", "2026-11-11-v26.20.0-retype-plus-bnb");
 const STORAGE_KEY = "retype_entries_v1";
 const AUTH_KEY = "retype_authed_v1";
 
@@ -99,6 +99,13 @@ const JNJ_REMATCH_URL = "__PORT_5000__".startsWith("__")
 const JNJ_ZIP_URL = "__PORT_5000__".startsWith("__")
   ? "/api/jnj-zip"
   : "__PORT_5000__/api/jnj-zip";
+// v26.18.0: BNB (RainWorx) export. Separate endpoints, J&J export untouched.
+const BNB_ZIP_URL = "__PORT_5000__".startsWith("__")
+  ? "/api/bnb-zip"
+  : "__PORT_5000__/api/bnb-zip";
+const BNB_SALES_URL = "__PORT_5000__".startsWith("__")
+  ? "/api/bnb-sales"
+  : "__PORT_5000__/api/bnb-sales";
 
 // Remember the last-used sale name and seller ID prefix so the user doesn't
 // have to retype for every entry in the same session.
@@ -1145,6 +1152,8 @@ function jnjRestorePrefs() {
   if (prefs.sale_name) jnjSaleName.value = prefs.sale_name;
   if (prefs.seller_id) jnjSellerId.value = prefs.seller_id;
   if (prefs.seller_start) jnjSellerStart.value = prefs.seller_start;
+  if (dncSite) dncSite.value = "bnb";   // v26.19.0: BNB only
+  bnbApplySite();
 }
 
 function jnjSavePrefs() {
@@ -1152,7 +1161,163 @@ function jnjSavePrefs() {
     sale_name: jnjSaleName.value.trim(),
     seller_id: jnjSellerId.value.trim(),
     seller_start: jnjSellerStart.value.trim() || "1000",
+    site: dncSite ? dncSite.value : "jnj",
   });
+}
+
+/* ---- v26.18.0: BNB MODE ----
+   Same reading + review screen. Only the export at the end is different.
+   Pick "BNB (RainWorx)" in the Website box and the Download ZIP button
+   builds a RainWorx import file instead of the J&J file. */
+const dncSite = document.getElementById("dncSite");
+const bnbCategory = document.getElementById("bnbCategory");
+const bnbStart = document.getElementById("bnbStart");
+const bnbEnd = document.getElementById("bnbEnd");
+const jnjPreviewTitle = document.getElementById("jnjPreviewTitle");
+const jnjSellerStartWrap = document.getElementById("jnjSellerStartWrap");
+let bnbSalesList = null;      // cached list from /api/bnb-sales
+let bnbSalesLoading = null;
+
+function bnbIsOn() { return true; }   // v26.19.0: J&J removed, always BNB
+
+function bnbNormSale(name) {
+  return String(name || "").toUpperCase()
+    .replace(/\s*~\s*/g, " ~ ")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+// "NOVEMBER 19 ~ CC SALE" -> "NOVEMBER 19|CC" so small typing differences still match.
+function bnbSaleKey(name) {
+  const n = bnbNormSale(name);
+  const m = n.match(/([A-Z]+)\.?\s+(\d{1,2})\D*?~\s*([A-Z]{1,3})\b/);
+  if (!m) return n;
+  return m[1].slice(0, 3) + " " + parseInt(m[2], 10) + "|" + m[3];
+}
+
+function bnbSetAuto(input, value) {
+  if (!input || !value) return;
+  if (input.value.trim() === "" || input.dataset.auto === "1") {
+    input.value = value;
+    input.dataset.auto = "1";
+  }
+}
+[bnbCategory, bnbStart, bnbEnd].forEach((el) => {
+  if (el) el.addEventListener("input", () => { delete el.dataset.auto; });
+});
+
+async function bnbLoadSales() {
+  if (bnbSalesList) return bnbSalesList;
+  if (bnbSalesLoading) return bnbSalesLoading;
+  bnbSalesLoading = (async () => {
+    try {
+      const res = await fetch(BNB_SALES_URL);
+      const j = await res.json();
+      bnbSalesList = Array.isArray(j.sales) ? j.sales : [];
+    } catch (e) {
+      jnjLog("BNB", "could not load BNB sales list:", e && e.message);
+      bnbSalesList = [];
+    }
+    bnbSalesLoading = null;
+    return bnbSalesList;
+  })();
+  return bnbSalesLoading;
+}
+
+async function bnbFillFromSale() {
+  if (!bnbIsOn()) return;
+  const name = jnjSaleName.value.trim();
+  if (!name) return;
+  const sales = await bnbLoadSales();
+  const key = bnbSaleKey(name);
+  let hit = sales.find((s) => s.name && bnbSaleKey(s.name) === key);
+  if (!hit) {
+    // Fall back to the letters only (AA / BB / CC) if the date didn't match.
+    const m = bnbNormSale(name).match(/~\s*([A-Z]{1,3})\b/);
+    if (m) hit = sales.find((s) => s.letters === m[1] && !s.name);
+  }
+  if (!hit) return;
+  bnbSetAuto(bnbCategory, hit.category);
+  bnbSetAuto(bnbStart, hit.start);
+  bnbSetAuto(bnbEnd, hit.end);
+}
+
+function bnbApplySite() {
+  const on = bnbIsOn();
+  document.querySelectorAll(".bnb-only").forEach((el) => el.classList.toggle("hidden", !on));
+  if (jnjSellerStartWrap) jnjSellerStartWrap.classList.add("hidden");
+  if (jnjPreviewTitle) jnjPreviewTitle.textContent = "BNB Sale Preview";
+  if (on) bnbFillFromSale();
+}
+if (dncSite) {
+  dncSite.addEventListener("change", () => { bnbApplySite(); jnjSavePrefs(); });
+}
+if (jnjSaleName) {
+  jnjSaleName.addEventListener("change", () => { if (bnbIsOn()) bnbFillFromSale(); });
+}
+
+async function bnbDownloadZip() {
+  if (!jnjState) return;
+  const saleName = jnjSaleName.value.trim();
+  if (!saleName) { toast("Please enter the Category / Sale name."); jnjSaleName.focus(); return; }
+  await bnbFillFromSale();
+  const category = (bnbCategory && bnbCategory.value.trim()) || "";
+
+  jnjSavePrefs();
+
+  jnjDownloadBtn.disabled = true;
+  const originalText = jnjDownloadBtn.textContent;
+  jnjDownloadBtn.textContent = "Building zip…";
+
+  try {
+    // Same order-safe photo map as the J&J export. The BNB server looks
+    // photos up by _row_key first, then item number.
+    const photoMap = {};
+    for (const it of jnjState.items) {
+      const bucketKey = it._row_key || it.item_num;
+      const fnames = (jnjState.itemPhotos && jnjState.itemPhotos[bucketKey]) || [];
+      for (const fname of fnames) photoMap[fname] = it._row_key || it.item_num;
+    }
+
+    const fd = new FormData();
+    fd.append("sale_name", saleName);
+    fd.append("category", category);
+    fd.append("start_dt", (bnbStart && bnbStart.value.trim()) || "");
+    fd.append("end_dt", (bnbEnd && bnbEnd.value.trim()) || "");
+    fd.append("stagger_every", "30");
+    fd.append("id_code", jnjSellerId.value.trim());
+    fd.append("items_json", JSON.stringify(jnjState.items));
+    fd.append("photo_map_json", JSON.stringify(photoMap));
+    let attachedCount = 0;
+    for (const fname of Object.keys(photoMap)) {
+      const info = jnjState.photos.get(fname);
+      if (!info || !info.file) continue;
+      fd.append("photos", info.file, fname);
+      attachedCount++;
+    }
+    jnjLog("BNB-ZIP", `photoMap ${Object.keys(photoMap).length} entries; attached ${attachedCount} photos; category=${category || "(auto)"}`);
+
+    const res = await fetch(BNB_ZIP_URL, { method: "POST", body: fd });
+    if (!res.ok) {
+      let msg = `server error (${res.status})`;
+      try { const j = await res.json(); msg = j.detail || msg; } catch {}
+      throw new Error(msg);
+    }
+    const blob = await res.blob();
+    const cd = res.headers.get("Content-Disposition") || "";
+    const match = cd.match(/filename="([^"]+)"/);
+    const filename = match ? match[1] : `bnb-sale-${jnjState.items.length}lots.zip`;
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url; a.download = filename; document.body.appendChild(a); a.click(); a.remove();
+    URL.revokeObjectURL(url);
+    toast("ZIP downloaded. Open CHECK-THIS.txt");
+  } catch (e) {
+    console.error(e);
+    toast(e.message || "Download failed");
+  } finally {
+    jnjDownloadBtn.disabled = false;
+    jnjDownloadBtn.textContent = originalText;
+  }
 }
 
 /* ---- STAGING WORKFLOW ----
@@ -1641,7 +1806,7 @@ try {
   const badge = document.createElement("div");
   badge.id = "buildIdBadge";
   badge.style.cssText = "position:fixed;bottom:8px;right:8px;z-index:9998;background:rgba(0,0,0,0.75);color:#7fff9f;padding:6px 10px;border-radius:6px;font-size:11px;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-weight:600;letter-spacing:0.02em;pointer-events:none;box-shadow:0 2px 8px rgba(0,0,0,0.3);";
-  badge.textContent = `v26.17.24 · ${BUILD_ID}`;
+  badge.textContent = `v26.20.0 · ${BUILD_ID}`;
   // v24: clicking the badge opens the debug log overlay — same as the error
   // banner button, but lets the user check the log even when things went
   // "fine" (e.g. build ran but nothing happened afterward).
@@ -1706,9 +1871,9 @@ try {
       const b = Number(j.key_b_active_builds || 0);
       const lbOn = Boolean(j.load_balancer_enabled);
       if (lbOn) {
-        badge.textContent = `v26.17.24 · A:${a} B:${b}`;
+        badge.textContent = `v26.20.0 · A:${a} B:${b}`;
       } else {
-        badge.textContent = `v26.17.24 · A:${a} (single key)`;
+        badge.textContent = `v26.20.0 · A:${a} (single key)`;
       }
     } catch {}
   }
@@ -1924,7 +2089,7 @@ async function jnjHandleFiles(input) {
   processingTray.classList.remove("hidden");
   processingList.innerHTML = "";
   const li = document.createElement("li");
-  li.innerHTML = `<span class="spinner"></span><span class="name">JnJ Sale Builder</span><span class="status">reading sheet…</span>`;
+  li.innerHTML = `<span class="spinner"></span><span class="name">BNB Sale Builder</span><span class="status">reading sheet…</span>`;
   processingList.appendChild(li);
   const statusEl = li.querySelector(".status");
 
@@ -2606,7 +2771,7 @@ function jnjShowErrorBanner(msg) {
     document.body.appendChild(banner);
   }
   banner.innerHTML = `
-    <div style="font-weight:600;margin-bottom:4px;">JnJ Sale Builder — error</div>
+    <div style="font-weight:600;margin-bottom:4px;">BNB Sale Builder - error</div>
     <div id="jnjErrorBannerMsg" style="font-size:13px;opacity:0.95;word-break:break-word;margin-bottom:10px;"></div>
     <div style="display:flex;gap:8px;flex-wrap:wrap;">
       <button type="button" id="jnjShowLogBtn" style="background:#ff5252;border:none;color:#fff;font-size:13px;font-weight:600;padding:8px 14px;border-radius:6px;cursor:pointer;">Show debug log</button>
@@ -3356,6 +3521,7 @@ async function jnjRetryMatch(rowKey) {
 
 async function jnjDownloadZip() {
   if (!jnjState) return;
+  if (bnbIsOn()) return bnbDownloadZip();   // v26.18.0: BNB export
   const saleName = jnjSaleName.value.trim();
   const sellerId = jnjSellerId.value.trim();
   const sellerStart = parseInt(jnjSellerStart.value.trim() || "1000", 10);

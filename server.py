@@ -3781,7 +3781,8 @@ async def jnj_diag():
         "recent_openai_failures": _openai_failure_count_recent(),
         "failure_threshold": _OPENAI_FAILURE_THRESHOLD,
         "python_version": _sys.version.split()[0],
-        "build_id": "2026-09-24-v26.17.24-no-screen-block",
+        "build_id": "2026-11-11-v26.20.0-retype-plus-bnb",
+        "bnb_drive_configured": bnb_drive_configured(),
     })
 
 
@@ -4427,3 +4428,475 @@ def _stream_zip_response(disk_path: str, download_name: str, size: int, cleanup)
             "Content-Length": str(size),
         },
     )
+
+
+# =====================================================================
+# v26.18.0: BNB MODE (bnbonlineauction.com, RainWorx Enterprise import)
+# ---------------------------------------------------------------------
+# J&J is now BNB. Same sheets, same divider cards, same review screen;
+# only the export is different. Rules come from BNB's own package
+# (RULES-FOR-DROPNCOPY.md + scripts/bnb_lotfile.py):
+#   - exact 45-column RainWorx template (a missing column makes
+#     Validate fail every line: "The given key was not present")
+#   - Title = LOT + SALE LETTERS + LOCATION + DESCRIPTION, ALL CAPS,
+#     no punctuation, max 80 chars ("2731BB1A 4 ASST PLANTERS ...")
+#   - Description wrapped in <p>, best-by dates appended as
+#     "BEST BY x. QUALITY GUARANTEED."
+#   - anything in (parentheses) is a staff note, not listing text
+#   - StartDTTM: 10:00 PM one week before the sale date
+#   - EndDTTM: 9:00 PM on the sale date, +1 minute every 30 lots
+#   - photos renamed LOT-1.jpg, LOT-2.jpg ... and linked from a public
+#     view-only Google Drive folder (only when Drive is set up on Render)
+# The J&J export (/api/jnj-zip) is NOT touched by any of this.
+# =====================================================================
+import httpx  # already installed as a dependency of the openai package
+from datetime import timedelta
+
+BNB_CSV_COLUMNS = (
+    ["Seller", "Category", "ListingType", "Currency", "Title", "Subtitle", "Description",
+     "Price", "Quantity", "AcceptOffers", "IsCustomTaxable1", "BuyersPremiumApplies"]
+    + [f"Image_{i}" for i in range(1, 21)]
+    + ["YouTubeID", "PdfAttachments", "Featured", "Bold", "Badge", "Highlight",
+       "ShippingOptions", "Duration", "StartDTTM", "EndDTTM", "AutoRelist",
+       "GoodTilCanceled", "ID Code"]
+)
+assert len(BNB_CSV_COLUMNS) == 45
+
+# Category IDs read from BNB's public Browse page in BNB's package. Used
+# only as a fallback if the live Browse page can't be read.
+BNB_FALLBACK_CATEGORIES = {"AA": "311154", "BB": "833558", "CC": "1473791"}
+_BNB_SALES_CACHE: Dict[str, Any] = {"at": 0.0, "sales": []}
+_MONTHS = ["JANUARY", "FEBRUARY", "MARCH", "APRIL", "MAY", "JUNE", "JULY",
+           "AUGUST", "SEPTEMBER", "OCTOBER", "NOVEMBER", "DECEMBER"]
+
+
+def bnb_norm_sale(name: str) -> str:
+    """'November 12~ bb  sale' -> 'NOVEMBER 12 ~ BB SALE' so typed names
+    match the names on BNB's Browse page."""
+    s = re.sub(r"\s*~\s*", " ~ ", (name or "").upper())
+    return re.sub(r"\s+", " ", s).strip()
+
+
+def bnb_parse_sale(name: str) -> Dict[str, str]:
+    """Pull the sale letters and sale date out of a sale name like
+    'NOVEMBER 12 ~ BB SALE'. Year is not in the name: use this year, or
+    next year if that date is more than 60 days in the past (a January
+    sale built in December)."""
+    s = bnb_norm_sale(name)
+    out = {"name": s, "letters": "", "end": "", "start": "", "year_guessed": ""}
+    m = re.search(r"~\s*([A-Z]{1,3})\s+SALE", s)
+    if m:
+        out["letters"] = m.group(1)
+    m = re.match(r"([A-Z]+)\.?\s+(\d{1,2})", s)
+    if m:
+        mon = next((i + 1 for i, full in enumerate(_MONTHS)
+                    if full.startswith(m.group(1)[:3]) and len(m.group(1)) >= 3), 0)
+        if mon:
+            today = datetime.now()
+            try:
+                d = datetime(today.year, mon, int(m.group(2)), 21, 0, 0)
+                if (today - d).days > 60:
+                    d = d.replace(year=today.year + 1)
+                out["end"] = bnb_fmt_dt(d)
+                out["start"] = bnb_fmt_dt((d - timedelta(days=7)).replace(hour=22, minute=0))
+                out["year_guessed"] = str(d.year)
+            except ValueError:
+                pass
+    return out
+
+
+def bnb_fmt_dt(t: datetime) -> str:
+    """RainWorx format: M/D/YYYY h:mm:ss PM (no leading zeros)."""
+    return f"{t.month}/{t.day}/{t.year} {t.strftime('%I:%M:%S %p').lstrip('0')}"
+
+
+def bnb_parse_dt(s: str) -> Optional[datetime]:
+    s = re.sub(r"\s+", " ", (s or "").strip().upper())
+    for fmt in ("%m/%d/%Y %I:%M:%S %p", "%m/%d/%Y %I:%M %p", "%m/%d/%Y %I %p"):
+        try:
+            return datetime.strptime(s, fmt)
+        except ValueError:
+            continue
+    return None
+
+
+@app.get("/api/bnb-sales")
+async def bnb_sales():
+    """Read-only: list the current sales + category IDs from BNB's public
+    Browse page (same regex as BNB's own `sales` command). Cached 10 min.
+    Never changes anything on the BNB website."""
+    now = time.time()
+    if _BNB_SALES_CACHE["sales"] and now - _BNB_SALES_CACHE["at"] < 600:
+        return {"ok": True, "source": "cache", "sales": _BNB_SALES_CACHE["sales"]}
+    try:
+        async with httpx.AsyncClient(timeout=30, follow_redirects=True,
+                                     headers={"User-Agent": "Mozilla/5.0"}) as c:
+            r = await c.get("https://bnbonlineauction.com/Browse")
+        html = r.text
+        found = re.findall(
+            r'href="/Browse/C(\d+)/[^"]*"[^>]*>(?:\s|<[^>]*>)*([A-Z]+ \d+ ~ ([A-Z]+) SALE)', html)
+        sales, seen = [], set()
+        for cid, name, letters in found:
+            if cid in seen:
+                continue
+            seen.add(cid)
+            p = bnb_parse_sale(name)
+            sales.append({"name": bnb_norm_sale(name), "letters": letters, "category": cid,
+                          "end": p["end"], "start": p["start"]})
+        if sales:
+            _BNB_SALES_CACHE.update(at=now, sales=sales)
+            return {"ok": True, "source": "bnbonlineauction.com", "sales": sales}
+        raise RuntimeError("no sales found on Browse page")
+    except Exception as e:
+        print(f"[bnb-sales] Browse read failed: {e}", flush=True)
+        return {"ok": False, "source": "fallback", "error": str(e)[:200],
+                "sales": [{"name": "", "letters": k, "category": v, "end": "", "start": ""}
+                          for k, v in BNB_FALLBACK_CATEGORIES.items()]}
+
+
+_BB_DATE = r"(?:0?[1-9]|1[0-2])/(?:2[4-9]|3[0-5]|20(?:2[4-9]|3[0-5]))"
+
+
+def bnb_split_description(raw: str) -> Dict[str, Any]:
+    """Clean one sheet description for BNB.
+
+    Returns {desc, bestby, same_pics, notes_removed}:
+      - (parentheses) are staff notes: removed, and reported.
+      - 'SAME PICS' means this lot reuses the previous lot's photos.
+      - A best-by date at the end ('8/26', '8/26 - 7/26', 'BB 8/26',
+        'BEST BY 8/26') is pulled out so it can be written as
+        'BEST BY 8/26. QUALITY GUARANTEED.' Only month/year dates with
+        a year 24-35 count, so fractions like 3/4 or 5/16 are left alone.
+    """
+    s = (raw or "").upper()
+    same_pics = bool(re.search(r"SAME\s*PICS?", s))
+    notes = re.findall(r"\(([^)]*)\)", s)
+    s = re.sub(r"\([^)]*\)", " ", s)
+    s = re.sub(r"SAME\s*PICS?", " ", s)
+    s = re.sub(r"\bQUALITY\s+GUARANTEED\b\.?", " ", s)
+    s = re.sub(r"\s+", " ", s).strip(" .,-")
+    bestby = ""
+    m = re.search(rf"(?:\b(?:BEST\s*BY|BB|EXP)\s*:?\s*)?({_BB_DATE}(?:\s*(?:-|TO|&|,)\s*{_BB_DATE})*)\s*$", s)
+    if m and (m.start() > 0):
+        bestby = re.sub(r"\s*-\s*", " - ", m.group(1)).strip()
+        s = s[:m.start()].strip(" .,-")
+    return {"desc": s, "bestby": bestby, "same_pics": same_pics,
+            "notes_removed": [n.strip() for n in notes if n.strip()]}
+
+
+def bnb_title(lot: str, letters: str, location: str, desc: str) -> Tuple[str, bool]:
+    """ALL CAPS, no punctuation (& -> AND), max 80 chars. Returns
+    (title, was_cut)."""
+    clean = re.sub(r"[^A-Z0-9 &]", "", desc.upper()).replace("&", " AND ")
+    clean = re.sub(r"\s+", " ", clean).strip()
+    loc = re.sub(r"[^A-Z0-9]", "", (location or "").upper())
+    full = f"{lot}{letters}{loc} {clean}".strip()
+    return full[:80].rstrip(), len(full) > 80
+
+
+# ---------------- Google Drive (only if set up on Render) ----------------
+# Needs three Render environment variables (never pasted in chat):
+#   GOOGLE_CLIENT_ID, GOOGLE_CLIENT_SECRET, GOOGLE_REFRESH_TOKEN
+# A refresh token from the Google account that owns the photos is used
+# (not a service account: service accounts have no Drive storage of
+# their own, so uploads into a normal Drive fail).
+def bnb_drive_configured() -> bool:
+    return all(os.environ.get(k) for k in
+               ("GOOGLE_CLIENT_ID", "GOOGLE_CLIENT_SECRET", "GOOGLE_REFRESH_TOKEN"))
+
+
+async def _drive_token(c: httpx.AsyncClient) -> str:
+    r = await c.post("https://oauth2.googleapis.com/token", data={
+        "client_id": os.environ["GOOGLE_CLIENT_ID"],
+        "client_secret": os.environ["GOOGLE_CLIENT_SECRET"],
+        "refresh_token": os.environ["GOOGLE_REFRESH_TOKEN"],
+        "grant_type": "refresh_token",
+    })
+    if r.status_code != 200:
+        raise RuntimeError(f"Google sign-in failed ({r.status_code}): {r.text[:200]}")
+    return r.json()["access_token"]
+
+
+async def bnb_drive_upload(folder_name: str, files: List[Tuple[str, str]]) -> Dict[str, Any]:
+    """Upload [(name, disk_path)] into a new Drive folder shared 'anyone
+    with the link - viewer'. Returns {folder_id, ids:{name:id}, failed:[...]}."""
+    out: Dict[str, Any] = {"folder_id": "", "ids": {}, "failed": []}
+    async with httpx.AsyncClient(timeout=120) as c:
+        tok = await _drive_token(c)
+        H = {"Authorization": f"Bearer {tok}"}
+        r = await c.post("https://www.googleapis.com/drive/v3/files", headers=H,
+                         json={"name": folder_name, "mimeType": "application/vnd.google-apps.folder"})
+        if r.status_code != 200:
+            raise RuntimeError(f"Drive folder create failed ({r.status_code}): {r.text[:200]}")
+        fid = r.json()["id"]
+        out["folder_id"] = fid
+        r = await c.post(f"https://www.googleapis.com/drive/v3/files/{fid}/permissions",
+                         headers=H, json={"role": "reader", "type": "anyone"})
+        if r.status_code not in (200, 201):
+            raise RuntimeError(f"Drive sharing failed ({r.status_code}): {r.text[:200]}")
+
+        sem = asyncio.Semaphore(4)
+
+        async def _one(name: str, path: str):
+            ctype = "image/png" if name.lower().endswith(".png") else "image/jpeg"
+            meta = json.dumps({"name": name, "parents": [fid]})
+            for attempt in range(5):
+                async with sem:
+                    with open(path, "rb") as fh:
+                        data = fh.read()
+                    files_part = {
+                        "metadata": ("metadata", meta, "application/json; charset=UTF-8"),
+                        "file": (name, data, ctype),
+                    }
+                    try:
+                        rr = await c.post(
+                            "https://www.googleapis.com/upload/drive/v3/files?uploadType=multipart&fields=id",
+                            headers=H, files=files_part)
+                    except Exception as e:
+                        rr = None
+                        err = str(e)
+                if rr is not None and rr.status_code == 200:
+                    out["ids"][name] = rr.json()["id"]
+                    return
+                err = f"{rr.status_code if rr is not None else 'net'} {rr.text[:120] if rr is not None else err}"
+                await asyncio.sleep(2 ** attempt)  # rate limit / hiccup: back off and retry
+            out["failed"].append(f"{name}: {err}")
+            print(f"[bnb-drive] upload failed {name}: {err}", flush=True)
+
+        await asyncio.gather(*[_one(n, p) for n, p in files])
+    return out
+
+
+def bnb_drive_link(file_id: str, name: str) -> str:
+    return f"https://drive.usercontent.google.com/download?id={file_id}&export=view&f={name}"
+
+
+async def bnb_test_links(urls: List[str]) -> List[str]:
+    """Every link must return an image before the CSV is delivered.
+    Returns the list of links that did NOT."""
+    bad: List[str] = []
+    sem = asyncio.Semaphore(6)
+    async with httpx.AsyncClient(timeout=30, follow_redirects=True) as c:
+        async def _t(u: str):
+            async with sem:
+                for attempt in range(3):
+                    try:
+                        r = await c.get(u)
+                        if r.status_code == 200 and "image" in r.headers.get("content-type", ""):
+                            return
+                    except Exception:
+                        pass
+                    await asyncio.sleep(1 + attempt * 2)
+                bad.append(u)
+        await asyncio.gather(*[_t(u) for u in urls])
+    return bad
+
+
+@app.post("/api/bnb-zip")
+async def bnb_zip(
+    sale_name: str = Form(""),
+    category: str = Form(""),
+    start_dt: str = Form(""),
+    end_dt: str = Form(""),
+    stagger_every: int = Form(30),
+    id_code: str = Form(""),
+    items_json: str = Form(...),
+    photo_map_json: str = Form(...),
+    photos: List[UploadFile] = File(default=[]),
+):
+    """Build a RainWorx import ZIP for BNB:
+       RainWorx-Import.csv   - exact 45-column template
+       CHECK-THIS.txt        - what to double-check before Validate
+       photos/LOT-N.jpg      - renamed photos (included when Drive links
+                               are not set up or any link failed)
+    """
+    try:
+        items = json.loads(items_json)
+        photo_map = json.loads(photo_map_json)  # {filename: row_key or item_num}
+    except Exception as e:
+        raise HTTPException(400, f"Bad JSON: {e}")
+    if not items:
+        raise HTTPException(400, "No items provided.")
+
+    sale = bnb_parse_sale(sale_name)
+    letters = sale["letters"]
+    if not letters:
+        raise HTTPException(400, "Sale name needs the sale letters, like 'NOVEMBER 12 ~ BB SALE'.")
+    category = re.sub(r"\D", "", category or "") or BNB_FALLBACK_CATEGORIES.get(letters, "")
+    if not category:
+        raise HTTPException(400, "Missing the Category ID for this sale.")
+    end0 = bnb_parse_dt(end_dt) or bnb_parse_dt(sale["end"])
+    if not end0:
+        raise HTTPException(400, "Missing or unreadable closing time (example: 11/19/2026 9:00:00 PM).")
+    start0 = bnb_parse_dt(start_dt) or bnb_parse_dt(sale["start"])
+    start_str = bnb_fmt_dt(start0) if start0 else ""
+
+    # Duplicate lot numbers: BNB's rule is STOP, never guess.
+    nums = [str(it.get("item_num", "")).strip() for it in items]
+    dups = sorted({n for n in nums if n and nums.count(n) > 1})
+    if dups:
+        raise HTTPException(400, f"Duplicate lot numbers: {', '.join(dups)}. Fix them on the review screen first.")
+
+    print(f"[bnb-zip] items={len(items)} photos={len(photos)} sale='{sale['name']}' cat={category} end={bnb_fmt_dt(end0)}", flush=True)
+
+    # Photos keyed by row (same keying the J&J export uses).
+    by_key: Dict[str, List[UploadFile]] = {}
+    for p in photos:
+        k = photo_map.get(p.filename or "")
+        if k:
+            by_key.setdefault(str(k), []).append(p)
+
+    work = tempfile.mkdtemp(prefix="bnbzip-")
+    try:
+        pdir = os.path.join(work, "photos")
+        os.makedirs(pdir)
+        rows: List[Dict[str, str]] = []
+        lot_files: List[List[str]] = []  # per row: [LOT-1.jpg, ...]
+        check: List[str] = []
+        prev_saved: List[str] = []
+        bestby_count = 0
+        for idx, it in enumerate(items):
+            lot = str(it.get("item_num", "")).strip()
+            key = str(it.get("_row_key") or lot)
+            info = bnb_split_description(str(it.get("description", "")))
+            desc = info["desc"]
+            if not desc or desc == "[ADD DESCRIPTION HERE]":
+                check.append(f"{lot}: NO DESCRIPTION. Type one in before importing.")
+                desc = ""
+            if info["notes_removed"]:
+                check.append(f"{lot}: removed staff note(s) in parentheses: {'; '.join(info['notes_removed'])}")
+            if info["bestby"]:
+                bestby_count += 1
+            title, cut = bnb_title(lot, letters, str(it.get("lot_code", "")), desc)
+            if cut:
+                check.append(f"{lot}: title was longer than 80 characters and got cut to: {title}")
+            body = desc.rstrip(".") + "." if desc else ""
+            if info["bestby"]:
+                body += f" BEST BY {info['bestby']}. QUALITY GUARANTEED."
+            ups = by_key.get(key) or by_key.get(lot) or []
+            saved: List[str] = []
+            for j, p in enumerate(ups[:20], start=1):
+                ext = (p.filename or "x.jpg").rsplit(".", 1)[-1].lower()
+                ext = "png" if ext == "png" else "jpg"
+                fn = f"{lot}-{j}.{ext}"
+                with open(os.path.join(pdir, fn), "wb") as fh:
+                    while True:
+                        b = await p.read(64 * 1024)
+                        if not b:
+                            break
+                        fh.write(b)
+                saved.append(fn)
+            if len(ups) > 20:
+                check.append(f"{lot}: has {len(ups)} photos, only the first 20 were used (RainWorx limit).")
+            if not saved and info["same_pics"] and prev_saved:
+                # SAME PICS: reuse the previous lot's photos under this lot's names.
+                for j, src in enumerate(prev_saved, start=1):
+                    fn = f"{lot}-{j}.{src.rsplit('.', 1)[-1]}"
+                    shutil.copy(os.path.join(pdir, src), os.path.join(pdir, fn))
+                    saved.append(fn)
+                check.append(f"{lot}: SAME PICS, used the previous lot's photos.")
+            if not saved:
+                check.append(f"{lot}: NO PHOTOS.")
+            else:
+                prev_saved = saved
+            row = {c: "" for c in BNB_CSV_COLUMNS}
+            row.update({
+                "Seller": "FREMONT", "Category": category, "ListingType": "Auction", "Currency": "USD",
+                "Title": title, "Description": f"<p>{body}</p>" if body else "",
+                "Price": "1.00", "Quantity": "1", "AcceptOffers": "False",
+                "IsCustomTaxable1": "True", "BuyersPremiumApplies": "True",
+                "Featured": "False", "Bold": "False", "Badge": "False", "Highlight": "False",
+                "StartDTTM": start_str,
+                "EndDTTM": bnb_fmt_dt(end0 + timedelta(minutes=(idx // stagger_every) if stagger_every > 0 else 0)),
+                "AutoRelist": "0", "GoodTilCanceled": "False",
+                "ID Code": re.sub(r"\D", "", str(it.get("sheet_seller_num") or "")) or re.sub(r"\D", "", id_code or ""),
+            })
+            if not row["ID Code"]:
+                check.append(f"{lot}: no ID Code (the highlighted number at the top of the sheet).")
+            rows.append(row)
+            lot_files.append(saved)
+
+        # ---- photo links ----
+        all_files = [fn for fs in lot_files for fn in fs]
+        link_note = ""
+        include_photos = True
+        if bnb_drive_configured() and all_files:
+            first, last = nums[0], nums[-1]
+            folder = f"{sale['name']} {first}-{last} Lot Photos - BNB Import"
+            try:
+                up = await bnb_drive_upload(folder, [(fn, os.path.join(pdir, fn)) for fn in all_files])
+                links = {fn: bnb_drive_link(fid, fn) for fn, fid in up["ids"].items()}
+                bad = await bnb_test_links(list(links.values()))
+                for fs, row in zip(lot_files, rows):
+                    for i, fn in enumerate(fs, start=1):
+                        row[f"Image_{i}"] = links.get(fn, fn)
+                missing = [f for f in all_files if f not in links]
+                if missing or bad:
+                    link_note = (f"PHOTO LINKS: {len(links)} uploaded to Google Drive folder '{folder}'. "
+                                 f"{len(missing)} failed to upload, {len(bad)} links did not open as images. "
+                                 f"Those rows still show a file name instead of a link. Photos are included in this ZIP.")
+                    for f in missing[:50]:
+                        check.append(f"photo failed to upload: {f}")
+                    for u in bad[:50]:
+                        check.append(f"photo link did not open: {u.split('&f=')[-1]}")
+                else:
+                    include_photos = False
+                    link_note = (f"PHOTO LINKS: all {len(links)} photos uploaded to Google Drive folder "
+                                 f"'{folder}' (anyone with the link can view) and every link was tested.")
+            except Exception as e:
+                print(f"[bnb-zip] Drive step failed: {e}", flush=True)
+                for fs, row in zip(lot_files, rows):
+                    for i, fn in enumerate(fs, start=1):
+                        row[f"Image_{i}"] = fn
+                link_note = f"PHOTO LINKS NOT MADE: Google Drive step failed ({str(e)[:160]}). Photos are in this ZIP."
+        else:
+            for fs, row in zip(lot_files, rows):
+                for i, fn in enumerate(fs, start=1):
+                    row[f"Image_{i}"] = fn
+            link_note = ("PHOTO LINKS NOT MADE: Google Drive is not set up on Drop N Copy yet. "
+                         "The Image columns hold photo file names (like 2731-1.jpg) and the photos "
+                         "are in the photos folder of this ZIP. RainWorx needs links, so do not import "
+                         "this file until the links are added.")
+
+        csv_buf = io.StringIO()
+        w = csv.DictWriter(csv_buf, fieldnames=BNB_CSV_COLUMNS, lineterminator="\r\n")
+        w.writeheader()
+        w.writerows(rows)
+
+        n_end = sorted({r["EndDTTM"] for r in rows}, key=lambda s: bnb_parse_dt(s) or end0)
+        readme = [
+            f"BNB SALE: {sale['name']}",
+            f"Category ID: {category}",
+            f"Lots: {len(rows)}  ({nums[0]} to {nums[-1]})",
+            f"Opens (StartDTTM): {start_str or '(blank)'}",
+            f"Closes (EndDTTM): {n_end[0]} to {n_end[-1]} (+1 minute every {stagger_every} lots)",
+            f"Year used: {end0.year}" + ("  <- check this" if sale['year_guessed'] and not end_dt else ""),
+            f"Best-by dates found on {bestby_count} of {len(rows)} lots (added as 'BEST BY ... QUALITY GUARANTEED.')",
+            "",
+            link_note,
+            "",
+            "THINGS TO CHECK",
+            "===============",
+        ] + ([f"- {c}" for c in check] or ["- Nothing flagged."]) + [
+            "",
+            "Run Validate in RainWorx before importing.",
+        ]
+
+        slug = re.sub(r"[^A-Za-z0-9]+", "-", sale["name"]).strip("-").lower() or "bnb-sale"
+        filename = f"bnb-{slug}-{len(rows)}lots.zip"
+        zpath = os.path.join(work, filename)
+        with zipfile.ZipFile(zpath, "w", zipfile.ZIP_DEFLATED) as zf:
+            zf.writestr("RainWorx-Import.csv", csv_buf.getvalue().encode("utf-8-sig"))
+            zf.writestr("CHECK-THIS.txt", "\r\n".join(readme).encode("utf-8"))
+            if include_photos:
+                for fn in sorted(os.listdir(pdir)):
+                    zf.write(os.path.join(pdir, fn), arcname=f"photos/{fn}")
+        size = os.path.getsize(zpath)
+        print(f"[bnb-zip] done: {len(rows)} lots, {len(all_files)} photos, {len(check)} flags, {size/1024/1024:.1f} MB", flush=True)
+        return _stream_zip_response(zpath, filename, size, lambda: shutil.rmtree(work, ignore_errors=True))
+    except HTTPException:
+        shutil.rmtree(work, ignore_errors=True)
+        raise
+    except Exception:
+        shutil.rmtree(work, ignore_errors=True)
+        raise

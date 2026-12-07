@@ -963,7 +963,8 @@ body {
   letter-spacing: 0.04em;
   margin-bottom: 4px;
 }
-.jnj-field input {
+.jnj-field input,
+.jnj-field select {
   width: 100%;
   padding: 8px 10px;
   font-size: 13px;

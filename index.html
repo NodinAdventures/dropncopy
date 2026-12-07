@@ -83,13 +83,13 @@
         </div>
       </div>
 
-      <!-- Box 2: JnJ Sale Builder (sheet + photos → zip) -->
+      <!-- Box 2: BNB Sale Builder (sheet + photos -> RainWorx zip). J&J removed in v26.19.0. -->
       <div class="drop-box drop-box-jnj">
         <div class="drop-box-header">
-          <div class="drop-box-title">JnJ Sale Builder</div>
+          <div class="drop-box-title">BNB Sale Builder</div>
           <div class="drop-box-sub">Sheet + photos → import-ready zip</div>
         </div>
-        <div id="jnjDropZone" class="dropzone dropzone-jnj" aria-label="Stage sheet and photos for JnJ Sale Builder" style="display:block;position:relative;">
+        <div id="jnjDropZone" class="dropzone dropzone-jnj" aria-label="Stage sheet and photos for BNB Sale Builder" style="display:block;position:relative;">
           <input id="jnjFileInput" type="file" multiple accept=".pdf,.zip,image/*" hidden />
           <input id="jnjSheetInput" type="file" multiple accept=".pdf,image/*" hidden />
           <input id="jnjPhotosInput" type="file" multiple accept=".zip,image/*" hidden />
@@ -100,7 +100,7 @@
               <rect x="3" y="14" width="7" height="7" rx="1" />
               <rect x="14" y="14" width="7" height="7" rx="1" />
             </svg>
-            <div class="dropzone-title">JnJ Sale Builder</div>
+            <div class="dropzone-title">BNB Sale Builder</div>
             <div class="dropzone-sub" style="margin-bottom:14px;">Add the sheet first, then the photos. They stage below until you tap Build.</div>
             <div class="jnj-stage-buttons" style="display:flex;gap:10px;flex-wrap:wrap;justify-content:center;">
               <button type="button" id="jnjAddSheetBtn" class="action-btn ghost" style="padding:10px 16px;">1. Add sheet(s) (PDF or photo)</button>
@@ -126,7 +126,7 @@
     <section id="jnjPreview" class="jnj-preview hidden">
       <div class="jnj-preview-head">
         <div>
-          <h2>JnJ Sale Preview</h2>
+          <h2 id="jnjPreviewTitle">BNB Sale Preview</h2>
           <div class="jnj-preview-sub" id="jnjPreviewSub">Review items and photo matches before exporting.</div>
         </div>
         <div class="jnj-preview-actions">
@@ -135,18 +135,33 @@
         </div>
       </div>
       <div class="jnj-preview-fields">
+        <!-- v26.19.0: J&J removed. BNB (RainWorx) is the only export now. -->
+        <input id="dncSite" type="hidden" value="bnb" />
         <label class="jnj-field">
           <span>Category / Sale name</span>
-          <input id="jnjSaleName" type="text" placeholder="AUGUST 27~ H SALE" />
+          <input id="jnjSaleName" type="text" placeholder="NOVEMBER 19 ~ CC SALE" />
         </label>
         <!-- v25.12: Seller ID prefix removed from the top — each item card now
              carries its own editable purple SELLER pill sourced from that sheet's
              boxed number. Seller ID is still kept as a hidden input so the
              existing CSV plumbing that references it keeps working. -->
         <input id="jnjSellerId" type="hidden" value="" />
-        <label class="jnj-field">
+        <label class="jnj-field hidden" id="jnjSellerStartWrap">
           <span>Starting number</span>
           <input id="jnjSellerStart" type="number" placeholder="1000" />
+        </label>
+        <!-- v26.18.0: BNB-only fields. Filled in from the BNB website when the sale name matches. -->
+        <label class="jnj-field bnb-only">
+          <span>BNB Category ID</span>
+          <input id="bnbCategory" type="text" inputmode="numeric" placeholder="1473791" />
+        </label>
+        <label class="jnj-field bnb-only">
+          <span>Opens</span>
+          <input id="bnbStart" type="text" placeholder="11/12/2026 10:00:00 PM" />
+        </label>
+        <label class="jnj-field bnb-only">
+          <span>First lot closes</span>
+          <input id="bnbEnd" type="text" placeholder="11/19/2026 9:00:00 PM" />
         </label>
         <label class="jnj-field jnj-field-photos">
           <span>Unmatched photos</span>
