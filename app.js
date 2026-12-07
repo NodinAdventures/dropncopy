@@ -10,7 +10,7 @@
 const PASSWORD = "LunchTime";
 // Deploy marker — bump when shipping a new build. Visible in the footer so
 // you can verify the browser is running the latest code without opening devtools.
-const BUILD_ID = "2026-12-07-v26.26.0-ai-card-look";
+const BUILD_ID = "2026-12-07-v26.26.1-verify-moves";
 
 // v24: capture EVERYTHING that happens during a build so we can see
 // silent failures. Wraps console.log/warn/error and fetch, and keeps
@@ -54,7 +54,7 @@ window.fetch = async (...args) => {
     throw err;
   }
 };
-jnjLog("BOOT", "v26.26.0 boot. BUILD_ID:", "2026-12-07-v26.26.0-ai-card-look");
+jnjLog("BOOT", "v26.26.1 boot. BUILD_ID:", "2026-12-07-v26.26.1-verify-moves");
 const STORAGE_KEY = "retype_entries_v1";
 const AUTH_KEY = "retype_authed_v1";
 
@@ -1668,6 +1668,32 @@ async function bnbAutoFixShift(st, run, photoNotes) {
   const after = keys.flatMap(k => neu.get(k)).join("\n");
   if (before !== after) return skip("order check failed");
 
+  // v26.26.1: before saving, ask the AI to check the NEW first photos of
+  // the moved lots. If they don't mostly match, put everything back.
+  {
+    const vfd = new FormData();
+    vfd.append("mode", "photos");
+    const vsent = [];
+    for (const k of keys) {
+      const list = neu.get(k);
+      if (!list.length || list.join("|") === old.get(k).join("|")) continue;
+      if (!(items[k].description || "").trim()) continue;
+      if (vsent.length >= 10) break;
+      const blob = await bnbShrinkPhoto(st.photos.get(list[0]));
+      if (!blob) continue;
+      vsent.push({ row_key: `VERIFY|${k}`, item_num: items[k].item_num, description: items[k].description || "" });
+      vfd.append("photos", blob, `${vsent.length}.jpg`);
+    }
+    if (vsent.length >= 2) {
+      vfd.append("rows_json", JSON.stringify(vsent));
+      const vout = await bnbPostCheck(vfd);
+      const vbad = new Set((vout.flags || []).filter(f => f.kind === "photo").map(f => f.row_key));
+      const good = vsent.filter(r => !vbad.has(r.row_key)).length;
+      jnjLog("AUTO-FIX", `verify after move: ${good} of ${vsent.length} moved lots match`);
+      if (good < Math.ceil(vsent.length * 0.6)) return skip(`the AI tried moving them but they matched worse (${good} of ${vsent.length}), so it put them back`);
+    }
+  }
+
   const lo = keys[0], hi = keys[keys.length - 1];
   for (const k of keys) {
     const it = items[k];
@@ -1798,11 +1824,22 @@ async function bnbRunAiCheck() {
   // warning: nothing is moved.
   const shifted = [];
   {
+    // v26.26.1: ONE lot that "matched" in the middle of a run does not end
+    // it (the AI sometimes calls a wrong photo a match, like lot 9050 on the
+    // October 1 sale, which split one shift into pieces).
     let run = [];
-    const flush = () => { if (run.length >= 3) shifted.push(run.slice()); run = []; };
+    let held = null;
+    const flush = () => { if (run.length >= 3) shifted.push(run.slice()); run = []; held = null; };
     for (const it of st.items) {
       if (!photoChecked.has(it._row_key)) continue;   // no photo checked: skip, don't break the run
-      if (photoBad.has(it._row_key)) run.push(it); else flush();
+      if (photoBad.has(it._row_key)) {
+        if (held) { run.push(held); held = null; }
+        run.push(it);
+      } else if (run.length >= 2 && !held) {
+        held = it;
+      } else {
+        flush();
+      }
     }
     flush();
   }
@@ -2447,7 +2484,7 @@ try {
   const badge = document.createElement("div");
   badge.id = "buildIdBadge";
   badge.style.cssText = "position:fixed;bottom:8px;right:8px;z-index:9998;background:rgba(0,0,0,0.75);color:#7fff9f;padding:6px 10px;border-radius:6px;font-size:11px;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-weight:600;letter-spacing:0.02em;pointer-events:none;box-shadow:0 2px 8px rgba(0,0,0,0.3);";
-  badge.textContent = `v26.26.0 · ${BUILD_ID}`;
+  badge.textContent = `v26.26.1 · ${BUILD_ID}`;
   // v24: clicking the badge opens the debug log overlay — same as the error
   // banner button, but lets the user check the log even when things went
   // "fine" (e.g. build ran but nothing happened afterward).
@@ -2512,11 +2549,11 @@ try {
       const b = Number(j.key_b_active_builds || 0);
       const lbOn = Boolean(j.load_balancer_enabled);
       if (j.ai_provider === "perplexity") {
-        badge.textContent = `v26.26.0 · Perplexity AI · A:${a}`;
+        badge.textContent = `v26.26.1 · Perplexity AI · A:${a}`;
       } else if (lbOn) {
-        badge.textContent = `v26.26.0 · OpenAI · A:${a} B:${b}`;
+        badge.textContent = `v26.26.1 · OpenAI · A:${a} B:${b}`;
       } else {
-        badge.textContent = `v26.26.0 · OpenAI · A:${a} (single key)`;
+        badge.textContent = `v26.26.1 · OpenAI · A:${a} (single key)`;
       }
     } catch {}
   }
