@@ -10,7 +10,7 @@
 const PASSWORD = "LunchTime";
 // Deploy marker — bump when shipping a new build. Visible in the footer so
 // you can verify the browser is running the latest code without opening devtools.
-const BUILD_ID = "2026-12-07-v26.26.1-verify-moves";
+const BUILD_ID = "2026-12-07-v26.27.0-nudge-buttons";
 
 // v24: capture EVERYTHING that happens during a build so we can see
 // silent failures. Wraps console.log/warn/error and fetch, and keeps
@@ -54,7 +54,7 @@ window.fetch = async (...args) => {
     throw err;
   }
 };
-jnjLog("BOOT", "v26.26.1 boot. BUILD_ID:", "2026-12-07-v26.26.1-verify-moves");
+jnjLog("BOOT", "v26.27.0 boot. BUILD_ID:", "2026-12-07-v26.27.0-nudge-buttons");
 const STORAGE_KEY = "retype_entries_v1";
 const AUTH_KEY = "retype_authed_v1";
 
@@ -2484,7 +2484,7 @@ try {
   const badge = document.createElement("div");
   badge.id = "buildIdBadge";
   badge.style.cssText = "position:fixed;bottom:8px;right:8px;z-index:9998;background:rgba(0,0,0,0.75);color:#7fff9f;padding:6px 10px;border-radius:6px;font-size:11px;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-weight:600;letter-spacing:0.02em;pointer-events:none;box-shadow:0 2px 8px rgba(0,0,0,0.3);";
-  badge.textContent = `v26.26.1 · ${BUILD_ID}`;
+  badge.textContent = `v26.27.0 · ${BUILD_ID}`;
   // v24: clicking the badge opens the debug log overlay — same as the error
   // banner button, but lets the user check the log even when things went
   // "fine" (e.g. build ran but nothing happened afterward).
@@ -2549,11 +2549,11 @@ try {
       const b = Number(j.key_b_active_builds || 0);
       const lbOn = Boolean(j.load_balancer_enabled);
       if (j.ai_provider === "perplexity") {
-        badge.textContent = `v26.26.1 · Perplexity AI · A:${a}`;
+        badge.textContent = `v26.27.0 · Perplexity AI · A:${a}`;
       } else if (lbOn) {
-        badge.textContent = `v26.26.1 · OpenAI · A:${a} B:${b}`;
+        badge.textContent = `v26.27.0 · OpenAI · A:${a} B:${b}`;
       } else {
-        badge.textContent = `v26.26.1 · OpenAI · A:${a} (single key)`;
+        badge.textContent = `v26.27.0 · OpenAI · A:${a} (single key)`;
       }
     } catch {}
   }
@@ -3755,7 +3755,13 @@ function jnjRenderPreview() {
       <div class="jnj-item-actions">
         ${badgeHtml}
         <div class="jnj-item-photos">${photosHtml}</div>
-        <button class="jnj-retry-btn" data-item="${escapeAttr(it.item_num)}">↻ Retry match</button>
+        <div class="jnj-nudge-row" style="display:flex;gap:4px;flex-wrap:wrap;justify-content:flex-end;">
+          <button type="button" class="jnj-retry-btn" data-nudge="first-up" title="Move this lot's FIRST photo to the end of the lot above">↑ First photo up</button>
+          <button type="button" class="jnj-retry-btn" data-nudge="last-down" title="Move this lot's LAST photo to the start of the lot below">↓ Last photo down</button>
+          <button type="button" class="jnj-retry-btn" data-nudge="all-up" title="This lot's photos join the lot above, and every lot below moves up one">⇈ Shift all up from here</button>
+          <button type="button" class="jnj-retry-btn" data-nudge="all-down" title="This lot's photos move to the lot below, and every lot below moves down one">⇊ Shift all down from here</button>
+          <button class="jnj-retry-btn" data-item="${escapeAttr(it.item_num)}">↻ Retry match</button>
+        </div>
       </div>
     `;
     jnjItemsList.appendChild(card);
@@ -3844,7 +3850,9 @@ function jnjRenderPreview() {
       }
     });
     // Retry button
-    card.querySelector(".jnj-retry-btn").addEventListener("click", () => jnjRetryMatch(it._row_key));
+    card.querySelector(".jnj-retry-btn[data-item]").addEventListener("click", () => jnjRetryMatch(it._row_key));
+    // v26.27.0: move photos only to the lot right above or below, in order.
+    card.querySelectorAll("[data-nudge]").forEach(b => b.addEventListener("click", () => jnjNudgePhotos(it._row_key, b.dataset.nudge)));
   }
 
   // Unmatched photos pool
@@ -4126,6 +4134,52 @@ document.addEventListener("click", (e) => {
 // v26.10: added optional `skipRender` — when moving many photos in a
 // loop (multi-select drop or bulk assign), pass true to defer the
 // expensive jnjRenderPreview() call until after the last move.
+/* v26.27.0: NUDGE PHOTOS. Photos only ever move to the lot right above or
+   right below, and always stay in the order they were taken. SAME PICS lots
+   are skipped over. No AI, no confirm step. */
+function jnjNudgePhotos(rowKey, how) {
+  if (!jnjState) return;
+  const st = jnjState;
+  const chain = st.items.filter(it => !/SAME\s*PICS?/i.test(it.description || ""));
+  const pos = chain.findIndex(it => it._row_key === rowKey);
+  if (pos < 0) return;
+  const get = (it) => (st.itemPhotos[it._row_key] = st.itemPhotos[it._row_key] || []);
+  const stamp = (it) => {
+    for (const f of get(it)) {
+      const info = st.photos.get(f);
+      if (info) { info.item_num_match = it.item_num; info.row_key_match = it._row_key; }
+    }
+  };
+  const cur = chain[pos], prev = chain[pos - 1], next = chain[pos + 1];
+  if (how === "first-up") {
+    if (!prev) { toast("This is the first lot, there is no lot above."); return; }
+    if (!get(cur).length) { toast("This lot has no photos."); return; }
+    get(prev).push(get(cur).shift());
+    stamp(prev);
+  } else if (how === "last-down") {
+    if (!next) { toast("This is the last lot, there is no lot below."); return; }
+    if (!get(cur).length) { toast("This lot has no photos."); return; }
+    get(next).unshift(get(cur).pop());
+    stamp(next);
+  } else if (how === "all-up") {
+    if (!prev) { toast("This is the first lot, there is no lot above."); return; }
+    st.itemPhotos[prev._row_key] = [...get(prev), ...get(cur)];
+    for (let k = pos; k < chain.length - 1; k++) st.itemPhotos[chain[k]._row_key] = get(chain[k + 1]).slice();
+    st.itemPhotos[chain[chain.length - 1]._row_key] = [];
+    for (let k = pos - 1; k < chain.length; k++) stamp(chain[k]);
+  } else if (how === "all-down") {
+    if (!next) { toast("This is the last lot, there is no lot below."); return; }
+    const last = chain.length - 1;
+    const tail = [...get(chain[last - 1]), ...get(chain[last])];
+    for (let k = last - 1; k > pos; k--) st.itemPhotos[chain[k]._row_key] = get(chain[k - 1]).slice();
+    st.itemPhotos[chain[last]._row_key] = tail;
+    st.itemPhotos[cur._row_key] = [];
+    for (let k = pos; k < chain.length; k++) stamp(chain[k]);
+  }
+  jnjLog("NUDGE", how, `lot ${cur.item_num}`);
+  jnjRenderPreview();
+}
+
 function jnjMovePhotoTo(fname, target, skipRender = false) {
   if (!jnjState) return;
   // Remove from wherever it currently is
