@@ -335,12 +335,24 @@ def detect_divider_qr(raw_bytes: bytes) -> bool:
             try:
                 attempts = [gray_full]
                 c = _center_crop(gray_full, 0.5)
-                attempts.append(cv2.resize(c, None, fx=2, fy=2, interpolation=cv2.INTER_CUBIC))
+                c2 = cv2.resize(c, None, fx=2, fy=2, interpolation=cv2.INTER_CUBIC)
+                attempts.append(c2)
                 for arr in attempts:
                     for decode in (_wechat_decode, _stock_decode):
                         if _hits_divider(decode(arr)):
                             print("QR-DEBUG: small card read on full-size pass", flush=True)
                             return True
+                # v26.25.1: blurry card in a plastic sleeve (Ashley, file 11
+                # 086). A sharpened copy and a contrast-boosted center read
+                # cards the plain pass misses. Still needs a REAL read.
+                def _sharp(a):
+                    bl = cv2.GaussianBlur(a, (0, 0), 2)
+                    return cv2.addWeighted(a, 1.8, bl, -0.8, 0)
+                clahe = cv2.createCLAHE(clipLimit=3.0, tileGridSize=(8, 8))
+                for arr in (_sharp(gray_full), clahe.apply(c2), _sharp(c2)):
+                    if _hits_divider(_wechat_decode(arr)):
+                        print("QR-DEBUG: blurry card read on sharpen pass", flush=True)
+                        return True
             except Exception as e:
                 print(f"QR small-card pass failed: {type(e).__name__}: {e}", flush=True)
 
@@ -3974,7 +3986,7 @@ async def jnj_diag():
         "recent_openai_failures": _openai_failure_count_recent(),
         "failure_threshold": _OPENAI_FAILURE_THRESHOLD,
         "python_version": _sys.version.split()[0],
-        "build_id": "2026-12-07-v26.24.4-gapfill-limit",
+        "build_id": "2026-12-07-v26.25.1-blurry-card",
         "ai_provider": AI_PROVIDER,
         "has_perplexity_key": bool(_PPLX_KEY),
         "pplx_model_big": _PPLX_MODEL_BIG if _PPLX_KEY else "",

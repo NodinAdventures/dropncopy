@@ -10,7 +10,7 @@
 const PASSWORD = "LunchTime";
 // Deploy marker — bump when shipping a new build. Visible in the footer so
 // you can verify the browser is running the latest code without opening devtools.
-const BUILD_ID = "2026-12-07-v26.24.4-gapfill-limit";
+const BUILD_ID = "2026-12-07-v26.25.1-blurry-card";
 
 // v24: capture EVERYTHING that happens during a build so we can see
 // silent failures. Wraps console.log/warn/error and fetch, and keeps
@@ -54,7 +54,7 @@ window.fetch = async (...args) => {
     throw err;
   }
 };
-jnjLog("BOOT", "v26.24.4 boot. BUILD_ID:", "2026-12-07-v26.24.4-gapfill-limit");
+jnjLog("BOOT", "v26.25.1 boot. BUILD_ID:", "2026-12-07-v26.25.1-blurry-card");
 const STORAGE_KEY = "retype_entries_v1";
 const AUTH_KEY = "retype_authed_v1";
 
@@ -1431,6 +1431,151 @@ async function bnbPostCheck(fd) {
   return res.json();
 }
 
+/* ---- v26.25.0: AI MOVES SHIFTED PHOTOS ----
+   A run of 3+ lots whose photos don't match means the photo groups are off
+   by one lot (a missed divider card, or a card shot twice where one shot
+   was not read). Test: for the first few lots of the run, ask the AI if the
+   photo matches the lot BEFORE or the lot AFTER. Only when the answer is
+   clear do we slide those photo groups one lot over. Photo order never
+   changes, nothing is removed. The spare group at one end is joined to
+   its neighbor; the empty lot at the other end gets its photos from the AI
+   split of the group next to it (if the AI can't find the split, that lot
+   is left empty and marked). */
+async function bnbAskSplit(st, files, lotA, lotB) {
+  if (!files || files.length < 2) return -1;
+  const sel = files.slice(0, 30);
+  const fd = new FormData();
+  fd.append("lots_json", JSON.stringify([lotA, lotB].map(it => ({ lot: it.item_num, description: it.description || "" }))));
+  for (let i = 0; i < sel.length; i++) {
+    const b = await bnbShrinkPhoto(st.photos.get(sel[i]), 512);
+    if (!b) return -1;
+    fd.append("photos", b, `p${i + 1}.jpg`);
+  }
+  const ctl = new AbortController();
+  const tmr = setTimeout(() => ctl.abort(), 45000);
+  try {
+    const res = await fetch(BNB_SPLIT_URL, { method: "POST", body: fd, signal: ctl.signal });
+    if (!res.ok) return -1;
+    const j = await res.json();
+    const best = (j.breaks || []).filter(b => Number(b.confidence) >= 60)
+      .sort((a, b) => Number(b.confidence) - Number(a.confidence))[0];
+    if (!best) return -1;
+    const n = Number(best.photo) - 1;   // index of the first photo of lotB
+    return (n >= 1 && n < sel.length) ? n : -1;
+  } catch (e) {
+    return -1;
+  } finally { clearTimeout(tmr); }
+}
+
+async function bnbAutoFixShift(st, run, photoNotes) {
+  const items = st.items;
+  const ia = items.indexOf(run[0]);
+  const ib = items.indexOf(run[run.length - 1]);
+  if (ia < 0 || ib < ia) return null;
+  const ph = (k) => (st.itemPhotos[items[k]._row_key] || []);
+  // Safety: every lot from one before to one after must already have photos
+  // and must not be a SAME PICS lot, or we leave it alone.
+  for (let k = Math.max(0, ia - 1); k <= Math.min(items.length - 1, ib + 1); k++) {
+    if (/SAME\s*PICS?/i.test(items[k].description || "")) { jnjLog("AUTO-FIX", `skip: SAME PICS lot ${items[k].item_num}`); return null; }
+    if (!ph(k).length) { jnjLog("AUTO-FIX", `skip: lot ${items[k].item_num} has no photos`); return null; }
+  }
+  // Ask: does lot k's first photo match lot k-1, or lot k+1?
+  const fd = new FormData();
+  fd.append("mode", "photos");
+  const sent = [];
+  for (const it of run.slice(0, 4)) {
+    const k = items.indexOf(it);
+    const fname = ph(k)[0];
+    for (const [tag, j] of [["m", k - 1], ["p", k + 1]]) {
+      if (j < 0 || j >= items.length || !(items[j].description || "").trim()) continue;
+      const blob = await bnbShrinkPhoto(st.photos.get(fname));
+      if (!blob) continue;
+      sent.push({ row_key: `SHIFTTEST|${tag}|${k}`, item_num: items[j].item_num, description: items[j].description || "" });
+      fd.append("photos", blob, `${sent.length}.jpg`);
+    }
+  }
+  if (sent.length < 2) return null;
+  fd.append("rows_json", JSON.stringify(sent));
+  const out = await bnbPostCheck(fd);
+  const bad = new Set((out.flags || []).filter(f => f.kind === "photo").map(f => f.row_key));
+  let plus = 0, minus = 0, nP = 0, nM = 0;
+  for (const r of sent) {
+    const tag = r.row_key.split("|")[1];
+    if (tag === "p") { nP++; if (!bad.has(r.row_key)) plus++; }
+    else { nM++; if (!bad.has(r.row_key)) minus++; }
+  }
+  jnjLog("AUTO-FIX", `lots ${run[0].item_num}-${run[run.length - 1].item_num}: matches next lot ${plus}/${nP}, matches lot before ${minus}/${nM}`);
+  let d = 0;
+  if (plus >= 2 && plus >= Math.ceil(nP * 0.6) && minus <= 1 && plus > minus) d = 1;
+  else if (minus >= 2 && minus >= Math.ceil(nM * 0.6) && plus <= 1 && minus > plus) d = -1;
+  if (!d) return null;
+  if (d === 1 && ib + 1 >= items.length) return null;   // nowhere to slide to
+  if (d === -1 && ia - 1 < 0) return null;
+
+  const old = new Map();
+  for (let k = Math.max(0, ia - 1); k <= Math.min(items.length - 1, ib + 1); k++) old.set(k, ph(k).slice());
+  const neu = new Map(old);
+  let emptyLot = -1, splitOk = false;
+  if (d === 1) {
+    // Photos sit one lot too early: slide each group one lot later.
+    neu.set(ib + 1, [...old.get(ib), ...old.get(ib + 1)]);
+    for (let k = ib - 1; k >= ia; k--) neu.set(k + 1, old.get(k));
+    // Lot ia's own photos are at the end of lot ia-1's group.
+    emptyLot = ia;
+    const g = old.get(ia - 1);
+    const cut = (ia - 1 >= 0 && g) ? await bnbAskSplit(st, g, items[ia - 1], items[ia]) : -1;
+    if (cut > 0) { neu.set(ia - 1, g.slice(0, cut)); neu.set(ia, g.slice(cut)); splitOk = true; }
+    else neu.set(ia, []);
+  } else {
+    // Photos sit one lot too late: slide each group one lot earlier.
+    // The first group of the run (often just an extra card shot) joins the
+    // lot before it.
+    neu.set(ia - 1, [...old.get(ia - 1), ...old.get(ia)]);
+    for (let k = ia + 1; k < ib; k++) neu.set(k - 1, old.get(k));
+    // The last group of the run holds lot ib-1's photos AND lot ib's own
+    // photos (the lot after the run already matches), so split it.
+    emptyLot = ib;
+    const g = old.get(ib);
+    const cut = await bnbAskSplit(st, g, items[ib - 1], items[ib]);
+    if (cut > 0) { neu.set(ib - 1, g.slice(0, cut)); neu.set(ib, g.slice(cut)); splitOk = true; }
+    else { neu.set(ib - 1, g.slice()); neu.set(ib, []); }
+  }
+  // Safety: the same photos, in the same order, before and after.
+  const keys = [...old.keys()].sort((a, b) => a - b);
+  const before = keys.flatMap(k => old.get(k)).join("\n");
+  const after = keys.flatMap(k => neu.get(k)).join("\n");
+  if (before !== after) { jnjLog("AUTO-FIX", "skip: order check failed"); return null; }
+
+  const lo = keys[0], hi = keys[keys.length - 1];
+  for (const k of keys) {
+    const it = items[k];
+    st.itemPhotos[it._row_key] = neu.get(k);
+    for (const f of neu.get(k)) {
+      const info = st.photos.get(f);
+      if (info) { info.item_num_match = it.item_num; info.row_key_match = it._row_key; }
+    }
+    const stale = photoNotes.get(it._row_key);
+    it._ai_check = (it._ai_check || []).filter(n => n !== stale);
+    if (k === emptyLot && !splitOk) {
+      it._ai_check.unshift(`AI moved photos because they looked shifted, but could not find this lot's own photos. They are probably at the end of the lot before - drag them here.`);
+    } else if (k === emptyLot) {
+      it._ai_check.unshift(`AI moved photos because they looked shifted and split this lot off the lot before. Check these photos.`);
+    } else if (neu.get(k).join("|") !== old.get(k).join("|")) {
+      it._ai_check.unshift(`AI moved photos into this lot because they looked shifted. Check these photos.`);
+      if (d === -1 && k === ia - 1 && old.get(ia).length === 1) {
+        it._ai_check.unshift(`The last photo in this lot (${old.get(ia)[0]}) is probably an extra divider card shot. Drag it to Unmatched if so.`);
+      }
+    }
+  }
+  const changed = keys.filter(k => neu.get(k).join("|") !== old.get(k).join("|"));
+  const range = changed.length ? `${items[changed[0]].item_num} to ${items[changed[changed.length - 1]].item_num}` : `${items[lo].item_num} to ${items[hi].item_num}`;
+  const summary = `Photos looked shifted around lot ${run[0].item_num}, so the AI moved the photos for lots ${range} one lot ${d === 1 ? "later" : "earlier"}, keeping them in order.`
+    + (splitOk ? "" : ` It could not find the photos for lot ${items[emptyLot].item_num} - drag them in.`)
+    + " Those lots are marked in orange.";
+  jnjLog("AUTO-FIX", summary);
+  return { range, summary, d, splitOk };
+}
+
 async function bnbRunAiCheck() {
   const st = jnjState;
   if (!st || !st.items || !st.items.length) return;
@@ -1484,6 +1629,7 @@ async function bnbRunAiCheck() {
   // match, so we can spot a run of mismatches (= photos shifted).
   const photoChecked = new Set();
   const photoBad = new Set();
+  const photoNotes = new Map();  // v26.25.0: so moved lots can drop stale photo notes
   const batches = [];
   for (let i = 0; i < withPhoto.length; i += 10) batches.push(withPhoto.slice(i, i + 10));
   let done = 0;
@@ -1508,7 +1654,7 @@ async function bnbRunAiCheck() {
           if (!stillCurrent()) return;
           addFlags(out.flags);
           for (const r of sent) photoChecked.add(r.row_key);
-          for (const f of out.flags || []) if (f.kind === "photo") photoBad.add(f.row_key);
+          for (const f of out.flags || []) if (f.kind === "photo") { photoBad.add(f.row_key); if (f.note) photoNotes.set(f.row_key, f.note); }
         }
       } catch (e) {
         errors.push(`photos: ${e.message || e}`);
@@ -1538,26 +1684,44 @@ async function bnbRunAiCheck() {
     }
     flush();
   }
+  // v26.25.0: the AI now MOVES the photos when it is sure which way they
+  // shifted. Photos keep the exact order they were taken in; no photo and
+  // no lot is ever removed. If the AI is not sure, it only warns like before.
+  const fixed = [];
+  const warnOnly = [];
   for (const r of shifted) {
+    if (!stillCurrent()) return;
+    bnbAiStatus(`AI check: photos look shifted at lot ${r[0].item_num}, working out how to fix it…`, "busy");
+    let res = null;
+    try { res = await bnbAutoFixShift(st, r, photoNotes); }
+    catch (e) { jnjLog("AUTO-FIX", `failed at lot ${r[0].item_num}: ${e && e.message}`); }
+    if (!stillCurrent()) return;
+    if (res) fixed.push(res); else warnOnly.push(r);
+  }
+  for (const r of warnOnly) {
     const first = r[0];
     first._ai_check = first._ai_check || [];
-    first._ai_check.unshift(`Photos look shifted starting here (${r.length} lots in a row don't match). A divider card is probably missing just before lot ${first.item_num}.`);
+    first._ai_check.unshift(`Photos look shifted starting here (${r.length} lots in a row don't match). A divider card is probably missing just before lot ${first.item_num}. The AI was not sure how to fix it, so nothing was moved.`);
     bnbPaintAiFlags(first);
   }
+  if (fixed.length) jnjRenderPreview();
   if (shifted.length) {
-    const lines = shifted.map(r => `starting at lot ${r[0].item_num} (${r.length} lots in a row, through lot ${r[r.length - 1].item_num})`);
-    jnjShowErrorBanner(`Photos look shifted ${lines.join("; and ")}. A divider card is probably missing near there. Nothing was moved - drag the photos to fix.`);
-    jnjLog("AI-CHECK", `shifted runs: ${lines.join(" | ")}`);
+    const lines = [];
+    for (const f of fixed) lines.push(f.summary);
+    for (const r of warnOnly) lines.push(`Photos look shifted starting at lot ${r[0].item_num} (${r.length} lots in a row, through lot ${r[r.length - 1].item_num}). The AI was not sure how to fix it, so nothing was moved there - drag the photos to fix.`);
+    jnjShowPhotoNotice(lines.join(" "));
+    jnjLog("AI-CHECK", `shifted runs: fixed=${fixed.length} warn=${warnOnly.length} | ${lines.join(" | ")}`);
   }
 
   const flagged = st.items.filter(it => (it._ai_check || []).length).length;
   const parts = [];
-  if (shifted.length) parts.push(`<strong>Photos look shifted</strong> ${shifted.map(r => `starting at lot ${escapeHtml(String(r[0].item_num))}`).join(" and ")}. A divider card is probably missing near there.`);
+  if (fixed.length) parts.push(`<strong>AI moved photos</strong> ${fixed.map(f => `for lots ${escapeHtml(f.range)}`).join(" and ")} because they looked shifted. Those lots are marked in orange - check them.`);
+  if (warnOnly.length) parts.push(`<strong>Photos look shifted</strong> ${warnOnly.map(r => `starting at lot ${escapeHtml(String(r[0].item_num))}`).join(" and ")}. A divider card is probably missing near there.`);
   if (flagged) parts.push(`${flagged} row${flagged === 1 ? "" : "s"} to look at (orange notes below).`);
   if (st.aiMissing.length) parts.push(`Handwritten rows that may not have been typed:<br>` + st.aiMissing.map(m => "&bull; " + escapeHtml(m)).join("<br>"));
   if (errors.length) parts.push(`Part of the check could not finish (${escapeHtml(errors[0])}${errors.length > 1 ? ` and ${errors.length - 1} more` : ""}).`);
   if (!parts.length) parts.push("Nothing looks wrong.");
-  parts.push("Nothing was changed. You can still build the ZIP any time.");
+  parts.push(fixed.length ? "Nothing else was changed. You can still build the ZIP any time." : "Nothing was changed. You can still build the ZIP any time.");
   bnbAiStatus(`<strong>AI check done.</strong> ` + parts.join(" "), errors.length ? "err" : (flagged || st.aiMissing.length ? "warn" : "ok"));
   if (btn) btn.disabled = false;
 }
@@ -2161,7 +2325,7 @@ try {
   const badge = document.createElement("div");
   badge.id = "buildIdBadge";
   badge.style.cssText = "position:fixed;bottom:8px;right:8px;z-index:9998;background:rgba(0,0,0,0.75);color:#7fff9f;padding:6px 10px;border-radius:6px;font-size:11px;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-weight:600;letter-spacing:0.02em;pointer-events:none;box-shadow:0 2px 8px rgba(0,0,0,0.3);";
-  badge.textContent = `v26.24.4 · ${BUILD_ID}`;
+  badge.textContent = `v26.25.1 · ${BUILD_ID}`;
   // v24: clicking the badge opens the debug log overlay — same as the error
   // banner button, but lets the user check the log even when things went
   // "fine" (e.g. build ran but nothing happened afterward).
@@ -2226,11 +2390,11 @@ try {
       const b = Number(j.key_b_active_builds || 0);
       const lbOn = Boolean(j.load_balancer_enabled);
       if (j.ai_provider === "perplexity") {
-        badge.textContent = `v26.24.4 · Perplexity AI · A:${a}`;
+        badge.textContent = `v26.25.1 · Perplexity AI · A:${a}`;
       } else if (lbOn) {
-        badge.textContent = `v26.24.4 · OpenAI · A:${a} B:${b}`;
+        badge.textContent = `v26.25.1 · OpenAI · A:${a} B:${b}`;
       } else {
-        badge.textContent = `v26.24.4 · OpenAI · A:${a} (single key)`;
+        badge.textContent = `v26.25.1 · OpenAI · A:${a} (single key)`;
       }
     } catch {}
   }
@@ -3113,7 +3277,7 @@ async function jnjHandleFiles(input) {
       const where = (gapFill.spots && gapFill.spots.length)
         ? " Split between: " + gapFill.spots.join("; ") + "."
         : "";
-      jnjShowErrorBanner(msg + where);
+      jnjShowPhotoNotice(msg + where);
     }
 
     jnjState = { items, photos: photoMap, itemPhotos, unmatched, sheetFiles: [...sheets], aiMissing: [] };
@@ -3148,6 +3312,26 @@ async function jnjHandleFiles(input) {
 // v24: Persistent error banner — never auto-dismisses, includes a "Show debug log"
 // button that opens a full-screen overlay with every logged event, plus a
 // "Copy log" button so the user can paste the full log back to me.
+// v26.24.5: divider card / photo order notices are NOT errors, so they get
+// their own orange box (no debug log button). Same spot on the screen.
+function jnjShowPhotoNotice(msg) {
+  jnjLog("PHOTO-NOTICE", msg);
+  let box = document.getElementById("jnjPhotoNotice");
+  if (!box) {
+    box = document.createElement("div");
+    box.id = "jnjPhotoNotice";
+    box.style.cssText = "position:fixed;top:12px;left:12px;right:12px;z-index:9998;background:#3a2a0c;border:1px solid #f0a020;color:#fff;padding:14px 44px 14px 16px;border-radius:12px;font-size:14px;line-height:1.4;box-shadow:0 8px 24px rgba(0,0,0,0.4);";
+    document.body.appendChild(box);
+  }
+  box.innerHTML = `
+    <div style="font-weight:600;margin-bottom:4px;">Check the divider cards</div>
+    <div id="jnjPhotoNoticeMsg" style="font-size:13px;opacity:0.95;word-break:break-word;"></div>
+    <button type="button" aria-label="Dismiss" style="position:absolute;top:8px;right:8px;background:transparent;border:none;color:#fff;font-size:22px;line-height:1;cursor:pointer;padding:4px 10px;">×</button>
+  `;
+  box.querySelector("#jnjPhotoNoticeMsg").textContent = msg;
+  box.querySelector("[aria-label='Dismiss']").onclick = () => box.remove();
+}
+
 function jnjShowErrorBanner(msg) {
   jnjLog("ERROR-BANNER", msg);
   let banner = document.getElementById("jnjErrorBanner");
