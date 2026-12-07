@@ -10,7 +10,7 @@
 const PASSWORD = "LunchTime";
 // Deploy marker — bump when shipping a new build. Visible in the footer so
 // you can verify the browser is running the latest code without opening devtools.
-const BUILD_ID = "2026-12-07-v26.21.0-perplexity-ai";
+const BUILD_ID = "2026-12-07-v26.22.0-ai-check";
 
 // v24: capture EVERYTHING that happens during a build so we can see
 // silent failures. Wraps console.log/warn/error and fetch, and keeps
@@ -54,7 +54,7 @@ window.fetch = async (...args) => {
     throw err;
   }
 };
-jnjLog("BOOT", "v26.21.0 boot. BUILD_ID:", "2026-12-07-v26.21.0-perplexity-ai");
+jnjLog("BOOT", "v26.22.0 boot. BUILD_ID:", "2026-12-07-v26.22.0-ai-check");
 const STORAGE_KEY = "retype_entries_v1";
 const AUTH_KEY = "retype_authed_v1";
 
@@ -100,6 +100,9 @@ const JNJ_ZIP_URL = "__PORT_5000__".startsWith("__")
   ? "/api/jnj-zip"
   : "__PORT_5000__/api/jnj-zip";
 // v26.18.0: BNB (RainWorx) export. Separate endpoints, J&J export untouched.
+const BNB_CHECK_URL = "__PORT_5000__".startsWith("__")
+  ? "/api/bnb-check"
+  : "__PORT_5000__/api/bnb-check";
 const BNB_ZIP_URL = "__PORT_5000__".startsWith("__")
   ? "/api/bnb-zip"
   : "__PORT_5000__/api/bnb-zip";
@@ -1255,6 +1258,167 @@ if (jnjSaleName) {
   jnjSaleName.addEventListener("change", () => { if (bnbIsOn()) bnbFillFromSale(); });
 }
 
+/* ---- v26.22.0: AI MISTAKE CHECK ----
+   After a sale is built, the AI compares (1) each handwritten sheet to the
+   typed rows and (2) each lot's main photo to its typed description.
+   It ONLY adds orange notes. It never edits, removes, merges or moves rows
+   or photos, and it never blocks the Download ZIP button. Notes ride along
+   into CHECK-THIS.txt via it._ai_check. */
+let bnbAiCheckRunId = 0;
+
+function bnbAiStatus(html, kind) {
+  const el = document.getElementById("bnbAiCheckStatus");
+  if (!el) return;
+  el.classList.remove("hidden", "ok", "warn", "err", "busy");
+  if (kind) el.classList.add(kind);
+  el.querySelector(".bnb-ai-check-text").innerHTML = html;
+}
+
+function bnbPaintAiFlags(it, card) {
+  if (!card) card = jnjItemsList.querySelector(`.jnj-item-card[data-row-key="${CSS.escape(it._row_key || "")}"]`);
+  if (!card) return;
+  card.querySelectorAll(".bnb-ai-flag").forEach(n => n.remove());
+  const notes = it._ai_check || [];
+  card.classList.toggle("bnb-ai-flagged", notes.length > 0);
+  if (!notes.length) return;
+  const box = document.createElement("div");
+  box.className = "bnb-ai-flag";
+  box.innerHTML = `<strong>AI check:</strong> ` + notes.map(n => escapeHtml(n)).join("<br>");
+  const desc = card.querySelector(".jnj-item-desc") || card;
+  desc.appendChild(box);
+}
+
+async function bnbShrinkPhoto(info) {
+  // Shrink to ~768px in the browser so we don't upload full phone photos.
+  try {
+    if (info && info.file && window.createImageBitmap) {
+      const bmp = await createImageBitmap(info.file);
+      const scale = Math.min(1, 768 / Math.max(bmp.width, bmp.height));
+      const c = document.createElement("canvas");
+      c.width = Math.max(1, Math.round(bmp.width * scale));
+      c.height = Math.max(1, Math.round(bmp.height * scale));
+      c.getContext("2d").drawImage(bmp, 0, 0, c.width, c.height);
+      if (bmp.close) bmp.close();
+      const blob = await new Promise(r => c.toBlob(r, "image/jpeg", 0.8));
+      if (blob) return blob;
+    }
+  } catch {}
+  try {
+    if (info && info.thumb && info.thumb.startsWith("data:")) {
+      return await (await fetch(info.thumb)).blob();
+    }
+  } catch {}
+  return (info && info.file) || null;
+}
+
+async function bnbPostCheck(fd) {
+  const res = await fetch(BNB_CHECK_URL, { method: "POST", body: fd });
+  if (!res.ok) {
+    let msg = `server error (${res.status})`;
+    try { const j = await res.json(); msg = j.detail || msg; } catch {}
+    throw new Error(msg);
+  }
+  return res.json();
+}
+
+async function bnbRunAiCheck() {
+  const st = jnjState;
+  if (!st || !st.items || !st.items.length) return;
+  const runId = ++bnbAiCheckRunId;
+  const stillCurrent = () => jnjState === st && runId === bnbAiCheckRunId;
+  const btn = document.getElementById("bnbAiCheckBtn");
+  if (btn) btn.disabled = true;
+
+  st.items.forEach(it => { it._ai_check = []; bnbPaintAiFlags(it); });
+  st.aiMissing = [];
+  const byKey = new Map(st.items.map(it => [it._row_key, it]));
+  const addFlags = (flags) => {
+    for (const f of flags || []) {
+      const it = byKey.get(f.row_key);
+      if (!it || !f.note) continue;
+      it._ai_check = it._ai_check || [];
+      if (!it._ai_check.includes(f.note)) it._ai_check.push(f.note);
+      bnbPaintAiFlags(it);
+    }
+  };
+  const errors = [];
+
+  // 1) Sheets vs typed rows
+  const sheetFiles = st.sheetFiles || [];
+  for (let s = 0; s < sheetFiles.length; s++) {
+    if (!stillCurrent()) return;
+    const rows = st.items.filter(it => it._sheet_file_idx === s);
+    if (!rows.length) continue;
+    bnbAiStatus(`AI check: reading sheet ${s + 1} of ${sheetFiles.length} against the typed rows…`, "busy");
+    try {
+      const fd = new FormData();
+      fd.append("mode", "sheet");
+      fd.append("sheet", sheetFiles[s]);
+      fd.append("rows_json", JSON.stringify(rows.map(it => ({
+        row_key: it._row_key, item_num: it.item_num, lot_code: it.lot_code || "", description: it.description || "",
+      }))));
+      const out = await bnbPostCheck(fd);
+      if (!stillCurrent()) return;
+      addFlags(out.flags);
+      for (const m of out.missing_rows || []) st.aiMissing.push(`Sheet ${s + 1}: ${m}`);
+      jnjLog("AI-CHECK", `sheet ${s + 1}: ${(out.flags || []).length} flags, ${(out.missing_rows || []).length} missing`);
+    } catch (e) {
+      errors.push(`sheet ${s + 1}: ${e.message || e}`);
+      jnjLog("AI-CHECK", `sheet ${s + 1} failed: ${e.message || e}`);
+    }
+  }
+
+  // 2) Main photo vs typed description, 10 lots per request
+  const withPhoto = st.items.filter(it => ((st.itemPhotos[it._row_key] || []).length > 0) && (it.description || "").trim());
+  const batches = [];
+  for (let i = 0; i < withPhoto.length; i += 10) batches.push(withPhoto.slice(i, i + 10));
+  let done = 0;
+  const worker = async () => {
+    while (batches.length) {
+      const batch = batches.shift();
+      if (!stillCurrent()) return;
+      try {
+        const fd = new FormData();
+        fd.append("mode", "photos");
+        const sent = [];
+        for (const it of batch) {
+          const fname = (st.itemPhotos[it._row_key] || [])[0];
+          const blob = await bnbShrinkPhoto(st.photos.get(fname));
+          if (!blob) continue;
+          sent.push({ row_key: it._row_key, item_num: it.item_num, description: it.description || "" });
+          fd.append("photos", blob, `${sent.length}.jpg`);
+        }
+        fd.append("rows_json", JSON.stringify(sent));
+        if (sent.length) {
+          const out = await bnbPostCheck(fd);
+          if (!stillCurrent()) return;
+          addFlags(out.flags);
+        }
+      } catch (e) {
+        errors.push(`photos: ${e.message || e}`);
+        jnjLog("AI-CHECK", `photo batch failed: ${e.message || e}`);
+      }
+      done += batch.length;
+      if (stillCurrent()) bnbAiStatus(`AI check: comparing photos to descriptions… ${done} of ${withPhoto.length} lots`, "busy");
+    }
+  };
+  if (withPhoto.length) {
+    bnbAiStatus(`AI check: comparing photos to descriptions… 0 of ${withPhoto.length} lots`, "busy");
+    await Promise.all([worker(), worker(), worker()]);
+  }
+  if (!stillCurrent()) return;
+
+  const flagged = st.items.filter(it => (it._ai_check || []).length).length;
+  const parts = [];
+  if (flagged) parts.push(`${flagged} row${flagged === 1 ? "" : "s"} to look at (orange notes below).`);
+  if (st.aiMissing.length) parts.push(`Handwritten rows that may not have been typed:<br>` + st.aiMissing.map(m => "&bull; " + escapeHtml(m)).join("<br>"));
+  if (errors.length) parts.push(`Part of the check could not finish (${escapeHtml(errors[0])}${errors.length > 1 ? ` and ${errors.length - 1} more` : ""}).`);
+  if (!parts.length) parts.push("Nothing looks wrong.");
+  parts.push("Nothing was changed. You can still build the ZIP any time.");
+  bnbAiStatus(`<strong>AI check done.</strong> ` + parts.join(" "), errors.length ? "err" : (flagged || st.aiMissing.length ? "warn" : "ok"));
+  if (btn) btn.disabled = false;
+}
+
 async function bnbDownloadZip() {
   if (!jnjState) return;
   const saleName = jnjSaleName.value.trim();
@@ -1806,7 +1970,7 @@ try {
   const badge = document.createElement("div");
   badge.id = "buildIdBadge";
   badge.style.cssText = "position:fixed;bottom:8px;right:8px;z-index:9998;background:rgba(0,0,0,0.75);color:#7fff9f;padding:6px 10px;border-radius:6px;font-size:11px;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-weight:600;letter-spacing:0.02em;pointer-events:none;box-shadow:0 2px 8px rgba(0,0,0,0.3);";
-  badge.textContent = `v26.21.0 · ${BUILD_ID}`;
+  badge.textContent = `v26.22.0 · ${BUILD_ID}`;
   // v24: clicking the badge opens the debug log overlay — same as the error
   // banner button, but lets the user check the log even when things went
   // "fine" (e.g. build ran but nothing happened afterward).
@@ -1871,11 +2035,11 @@ try {
       const b = Number(j.key_b_active_builds || 0);
       const lbOn = Boolean(j.load_balancer_enabled);
       if (j.ai_provider === "perplexity") {
-        badge.textContent = `v26.21.0 · Perplexity AI · A:${a}`;
+        badge.textContent = `v26.22.0 · Perplexity AI · A:${a}`;
       } else if (lbOn) {
-        badge.textContent = `v26.21.0 · OpenAI · A:${a} B:${b}`;
+        badge.textContent = `v26.22.0 · OpenAI · A:${a} B:${b}`;
       } else {
-        badge.textContent = `v26.21.0 · OpenAI · A:${a} (single key)`;
+        badge.textContent = `v26.22.0 · OpenAI · A:${a} (single key)`;
       }
     } catch {}
   }
@@ -2175,13 +2339,20 @@ async function jnjHandleFiles(input) {
     }
     const sheetResults = [];
     let virtualIdx = 0;
+    let sheetFileIdx = -1;
     for (const { sd, sheetFile } of rawSheetResponses) {
+      sheetFileIdx += 1;
+      const thisFileIdx = sheetFileIdx;
       const pages = Array.isArray(sd.pages) && sd.pages.length
         ? sd.pages
         : [{ items: sd.items || [], seller_number: sd.seller_number || "", seller_groups: sd.seller_groups || [] }];
       pages.forEach((pageObj, pageIdx) => {
         const label = pages.length > 1 ? `${sheetFile.name} p${pageIdx + 1}` : sheetFile.name;
-        sheetResults.push(stampPage(pageObj, virtualIdx, label, totalVirtualSheets));
+        const stamped = stampPage(pageObj, virtualIdx, label, totalVirtualSheets);
+        // v26.22.0: remember which uploaded sheet file each row came from so
+        // the AI mistake check can compare it to the right handwriting.
+        (stamped.items || []).forEach(i => { i._sheet_file_idx = thisFileIdx; });
+        sheetResults.push(stamped);
         virtualIdx += 1;
       });
     }
@@ -2734,9 +2905,12 @@ async function jnjHandleFiles(input) {
       toast(`Detected ${blanks.length} blank divider${blanks.length===1?"":"s"} — split items accordingly.`);
     }
 
-    jnjState = { items, photos: photoMap, itemPhotos, unmatched };
+    jnjState = { items, photos: photoMap, itemPhotos, unmatched, sheetFiles: [...sheets], aiMissing: [] };
     jnjLog("BUILD-COMPLETE", `items=${items.length}`, `photos=${photoMap.size}`, `unmatched=${unmatched.length}`);
     jnjRenderPreview();
+    // v26.22.0: start the AI mistake check in the background. It only adds
+    // notes; it never changes, removes or moves rows or photos.
+    bnbRunAiCheck();
     // v24: verify preview actually became visible — if it didn't, something is
     // hiding it. Log and force it visible.
     setTimeout(() => {
@@ -3006,6 +3180,7 @@ function jnjRenderPreview() {
       </div>
     `;
     jnjItemsList.appendChild(card);
+    bnbPaintAiFlags(it, card);
 
     // Wire up inline editors — on blur, write back to jnjState.items so
     // downstream CSV/ZIP export uses the corrected values.
@@ -3607,6 +3782,7 @@ async function jnjDownloadZip() {
 }
 
 jnjDownloadBtn.addEventListener("click", jnjDownloadZip);
+{ const b = document.getElementById("bnbAiCheckBtn"); if (b) b.addEventListener("click", () => bnbRunAiCheck()); }
 jnjCancelBtn.addEventListener("click", () => {
   if (confirm("Discard this sale preview?")) jnjResetState();
 });

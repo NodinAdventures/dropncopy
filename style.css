@@ -1543,3 +1543,14 @@ tr.jnj-warn td.idx { color: #713f12; font-weight: 600; }
   line-height: 1.5;
 }
 .jnj-warn-banner strong { color: #713f12; }
+
+/* v26.22.0: AI mistake check */
+.bnb-ai-check{display:flex;gap:12px;align-items:flex-start;justify-content:space-between;margin:10px 0 14px;padding:10px 12px;border-radius:8px;border:1px solid #555;background:rgba(255,255,255,0.04);font-size:13px;line-height:1.45;}
+.bnb-ai-check.hidden{display:none;}
+.bnb-ai-check.busy{border-color:#6b8afd;}
+.bnb-ai-check.ok{border-color:#3ecf8e;}
+.bnb-ai-check.warn{border-color:#f5a524;}
+.bnb-ai-check.err{border-color:#f87171;}
+.bnb-ai-check .ghost-btn{flex:0 0 auto;}
+.jnj-item-card.bnb-ai-flagged{outline:2px solid #f5a524;outline-offset:-2px;}
+.bnb-ai-flag{margin-top:6px;padding:6px 8px;border-radius:6px;background:rgba(245,165,36,0.14);border-left:3px solid #f5a524;font-size:12.5px;line-height:1.4;}

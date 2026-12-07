@@ -3880,7 +3880,7 @@ async def jnj_diag():
         "recent_openai_failures": _openai_failure_count_recent(),
         "failure_threshold": _OPENAI_FAILURE_THRESHOLD,
         "python_version": _sys.version.split()[0],
-        "build_id": "2026-12-07-v26.21.0-perplexity-ai",
+        "build_id": "2026-12-07-v26.22.0-ai-check",
         "ai_provider": AI_PROVIDER,
         "has_perplexity_key": bool(_PPLX_KEY),
         "pplx_model_big": _PPLX_MODEL_BIG if _PPLX_KEY else "",
@@ -4623,6 +4623,193 @@ def bnb_parse_dt(s: str) -> Optional[datetime]:
     return None
 
 
+# ---------------------------------------------------------------------------
+# v26.22.0: AI mistake check (BNB Sale Builder).
+# ---------------------------------------------------------------------------
+# Runs AFTER the sale is built, BEFORE the ZIP. It only REPORTS problems.
+# It never changes, removes, merges or reorders rows or photos. The browser
+# shows each note on the row it belongs to, and the notes are copied into
+# CHECK-THIS.txt in the ZIP.
+#   mode=sheet  : one sheet file (image or PDF) + the typed rows from it.
+#                 The AI compares the handwriting to the typed rows.
+#   mode=photos : up to 10 rows, each with its main photo. The AI says if a
+#                 photo clearly shows something different from the typed
+#                 description.
+
+_BNB_CHECK_SHEET_PROMPT = (
+    "You are double-checking a typed copy of a handwritten estate-auction intake sheet.\n"
+    "The image(s) are the handwritten sheet. Below is the typed list, one row per line, "
+    "formatted as  ROW n | LOT number | LOCATION code | DESCRIPTION.\n\n"
+    "Compare every typed row against the handwriting and report ONLY real mistakes:\n"
+    "- a lot number that does not match the handwriting\n"
+    "- a word or number in the description that was misread, left out, or added\n"
+    "- quantities, sizes, brands, model numbers or dates that differ\n"
+    "- a typed row that is not on the sheet, or two sheet rows that were combined\n"
+    "- a handwritten row that has NO typed row at all (put these in missing_rows)\n\n"
+    "Do NOT report: capital letters, spelling fixes, punctuation, abbreviations written out, "
+    "words in a different but equivalent order, crossed-out writing that was correctly left out, "
+    "or the office-use columns. If you are not sure, do not report it.\n\n"
+    "Answer with JSON only, in this shape:\n"
+    '{"problems": [{"row": 3, "issue": "short plain explanation", "sheet_says": "what the handwriting says"}], '
+    '"missing_rows": [{"sheet_says": "what the handwriting says"}]}\n'
+    'Use {"problems": [], "missing_rows": []} if everything matches.\n\n'
+    "TYPED ROWS:\n"
+)
+
+_BNB_CHECK_PHOTO_PROMPT = (
+    "These are photos from an estate auction. Each photo is labeled PHOTO n and has the typed "
+    "description of the lot it was assigned to. Photos can be close-ups, partial views, a box of "
+    "mixed items, or taken from odd angles, and that is fine.\n\n"
+    "Report ONLY clear problems:\n"
+    "- the photo plainly shows a different kind of item than the description\n"
+    "- the description states a color, count or material that the photo clearly contradicts\n"
+    "If the photo could reasonably be the described item, do not report it. If you are not sure, "
+    "do not report it.\n\n"
+    "Answer with JSON only, in this shape:\n"
+    '{"problems": [{"photo": 2, "issue": "short plain explanation of what the photo shows"}]}\n'
+    'Use {"problems": []} if nothing is clearly wrong.\n\n'
+)
+
+
+def _bnb_check_parse(raw: str) -> Dict[str, Any]:
+    raw = (raw or "").strip()
+    if raw.startswith("```"):
+        raw = re.sub(r"^```[a-zA-Z]*\s*|\s*```$", "", raw)
+    try:
+        out = json.loads(raw)
+        return out if isinstance(out, dict) else {}
+    except Exception:
+        m = re.search(r"\{.*\}", raw, re.S)
+        if m:
+            try:
+                return json.loads(m.group(0))
+            except Exception:
+                return {}
+    return {}
+
+
+def _bnb_shrink_for_check(raw: bytes, max_side: int = 2000) -> tuple:
+    """Return (jpeg_bytes, 'image/jpeg'), shrinking big phone photos so the
+    request stays small. Falls back to the original bytes if PIL can't read it."""
+    try:
+        with Image.open(io.BytesIO(raw)) as img:
+            img = img.convert("RGB")
+            img.thumbnail((max_side, max_side))
+            buf = io.BytesIO()
+            img.save(buf, format="JPEG", quality=85)
+            return buf.getvalue(), "image/jpeg"
+    except Exception:
+        return raw, "image/jpeg"
+
+
+@app.post("/api/bnb-check")
+async def bnb_check(
+    mode: str = Form(...),
+    rows_json: str = Form(...),
+    sheet: Optional[UploadFile] = File(None),
+    photos: List[UploadFile] = File([]),
+):
+    try:
+        rows = json.loads(rows_json)
+        if not isinstance(rows, list):
+            raise ValueError("rows_json must be a list")
+    except Exception as e:
+        raise HTTPException(400, f"bad rows_json: {e}")
+    if not _AI_KEY:
+        raise HTTPException(503, "No AI key is set on the server.")
+
+    flags: List[Dict[str, str]] = []
+    missing: List[str] = []
+
+    async with bind_client_for_build():
+        if mode == "sheet":
+            if sheet is None:
+                raise HTTPException(400, "sheet file is required for mode=sheet")
+            raw = await sheet.read()
+            name = (sheet.filename or "").lower()
+            ctype = (sheet.content_type or "").lower()
+            pages: List[tuple] = []
+            if name.endswith(".pdf") or ctype == "application/pdf":
+                for pb in render_pdf_pages(raw, dpi=150):
+                    if not is_blank_image(pb):
+                        pages.append(_bnb_shrink_for_check(pb))
+            else:
+                pages.append(_bnb_shrink_for_check(raw))
+            pages = pages[:8]
+            if not pages:
+                raise HTTPException(400, "Sheet appears blank.")
+            lines = []
+            for i, r in enumerate(rows, start=1):
+                lines.append(f"ROW {i} | LOT {r.get('item_num','')} | LOCATION {r.get('lot_code','') or '-'} | {r.get('description','')}")
+            content: List[Dict[str, Any]] = [{"type": "text", "text": _BNB_CHECK_SHEET_PROMPT + "\n".join(lines)}]
+            for pb, mt in pages:
+                b64 = base64.standard_b64encode(pb).decode("utf-8")
+                content.append({"type": "image_url", "image_url": {"url": f"data:{mt};base64,{b64}", "detail": "high"}})
+            resp = await _openai_with_retry(
+                lambda: _current_client.get().chat.completions.create(
+                    model="gpt-4o",
+                    messages=[{"role": "user", "content": content}],
+                    max_tokens=3000,
+                    response_format={"type": "json_object"},
+                ),
+                op_name="bnb_check_sheet",
+            )
+            out = _bnb_check_parse(resp.choices[0].message.content or "")
+            for pr in out.get("problems") or []:
+                try:
+                    n = int(pr.get("row"))
+                except Exception:
+                    continue
+                if 1 <= n <= len(rows):
+                    note = str(pr.get("issue") or "").strip()
+                    says = str(pr.get("sheet_says") or "").strip()
+                    if says:
+                        note = f"{note} (sheet looks like: {says})" if note else f"sheet looks like: {says}"
+                    if note:
+                        flags.append({"row_key": str(rows[n - 1].get("row_key", "")), "kind": "sheet", "note": note[:300]})
+            for mr in out.get("missing_rows") or []:
+                says = str((mr or {}).get("sheet_says") or "").strip() if isinstance(mr, dict) else str(mr)
+                if says:
+                    missing.append(says[:200])
+        elif mode == "photos":
+            if not photos:
+                return JSONResponse({"flags": [], "missing_rows": [], "checked": 0})
+            rows = rows[:10]
+            content = [{"type": "text", "text": _BNB_CHECK_PHOTO_PROMPT}]
+            used: List[Dict[str, Any]] = []
+            for i, (r, ph) in enumerate(zip(rows, photos), start=1):
+                pb, mt = _bnb_shrink_for_check(await ph.read(), max_side=768)
+                b64 = base64.standard_b64encode(pb).decode("utf-8")
+                content.append({"type": "text", "text": f"PHOTO {i} - typed description: {r.get('description','')}"})
+                content.append({"type": "image_url", "image_url": {"url": f"data:{mt};base64,{b64}", "detail": "low"}})
+                used.append(r)
+            resp = await _openai_with_retry(
+                lambda: _current_client.get().chat.completions.create(
+                    model="gpt-4o",
+                    messages=[{"role": "user", "content": content}],
+                    max_tokens=1200,
+                    response_format={"type": "json_object"},
+                ),
+                op_name="bnb_check_photos",
+            )
+            out = _bnb_check_parse(resp.choices[0].message.content or "")
+            for pr in out.get("problems") or []:
+                try:
+                    n = int(pr.get("photo"))
+                except Exception:
+                    continue
+                if 1 <= n <= len(used):
+                    note = str(pr.get("issue") or "").strip()
+                    if note:
+                        flags.append({"row_key": str(used[n - 1].get("row_key", "")), "kind": "photo",
+                                      "note": f"photo may not match: {note}"[:300]})
+            rows = used
+        else:
+            raise HTTPException(400, "mode must be sheet or photos")
+
+    return JSONResponse({"flags": flags, "missing_rows": missing, "checked": len(rows)})
+
+
 @app.get("/api/bnb-sales")
 async def bnb_sales():
     """Read-only: list the current sales + category IDs from BNB's public
@@ -4916,6 +5103,9 @@ async def bnb_zip(
             })
             if not row["ID Code"]:
                 check.append(f"{lot}: no ID Code (the highlighted number at the top of the sheet).")
+            # v26.22.0: notes from the AI mistake check (flag only, nothing changed).
+            for note in (it.get("_ai_check") or [])[:5]:
+                check.append(f"{lot}: AI check - {str(note)[:240]}")
             rows.append(row)
             lot_files.append(saved)
 
