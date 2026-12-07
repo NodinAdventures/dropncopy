@@ -21,7 +21,7 @@ from typing import List, Tuple, Dict, Any, Optional
 
 import os
 
-from openai import AsyncOpenAI, RateLimitError, APIStatusError, APIConnectionError, APITimeoutError
+from openai import AsyncOpenAI, RateLimitError, APIStatusError, APIConnectionError, APITimeoutError, BadRequestError
 from fastapi import FastAPI, UploadFile, File, HTTPException, Form, Request
 from fastapi.responses import StreamingResponse, FileResponse, Response, JSONResponse
 from fastapi.staticfiles import StaticFiles
@@ -367,8 +367,10 @@ _OPENAI_KEY_2 = (os.environ.get("OPENAI_API_KEY_2") or "").strip().strip('"').st
 # fails much sooner on flaky OpenAI afternoons) to explicit 90s per request.
 # Combined with 4 retries (v25.77) at exponential backoff, that gives plenty
 # of grace per photo before we give up. Enough to ride out OpenAI wobbles.
-client = (AsyncOpenAI(api_key=_OPENAI_KEY, timeout=90.0)
-          if _OPENAI_KEY else AsyncOpenAI(timeout=90.0))
+# v26.21.0: if there is no OpenAI key at all (Perplexity-only setup), use a
+# placeholder so the app still starts. The placeholder is never used when
+# PERPLEXITY_API_KEY is set, because the client is swapped out below.
+client = AsyncOpenAI(api_key=_OPENAI_KEY or "not-set", timeout=90.0)
 
 # v25.77: Two-client load balancer.
 # ---------------------------------
@@ -390,6 +392,102 @@ import contextvars
 client_a = client  # primary, always exists (may be unauthenticated if key missing)
 client_b = (AsyncOpenAI(api_key=_OPENAI_KEY_2, timeout=90.0)
             if _OPENAI_KEY_2 else None)
+
+# v26.21.0: Perplexity API switch.
+# --------------------------------
+# If PERPLEXITY_API_KEY is set in Render, EVERY AI call goes to Perplexity's
+# Orchestrator API (OpenAI-compatible chat completions) instead of OpenAI.
+# If PERPLEXITY_API_KEY is NOT set, nothing changes: the app uses the
+# OpenAI keys exactly like v26.20.0. So the way to roll back is simply to
+# delete PERPLEXITY_API_KEY in Render (no code change needed).
+#
+# The old code asks for "gpt-4o" (big, reads sheets + tags) and
+# "gpt-4o-mini" (small yes/no photo checks). Those names are swapped here:
+#   gpt-4o      -> PPLX_MODEL_BIG   (default openai/gpt-6-sol)
+#   gpt-4o-mini -> PPLX_MODEL_SMALL (default openai/gpt-6-luna)
+# Both can be changed in Render env vars without touching code.
+#
+# The newer models "think" before answering, and that thinking counts
+# against the token limit. Some old calls only allow 5-30 tokens (a YES/NO
+# answer), which would come back EMPTY on a thinking model. So the adapter
+# adds PPLX_EXTRA_TOKENS (default 2000) of headroom to every call and asks
+# for low reasoning effort. You only pay for tokens actually used, so the
+# headroom does not cost anything by itself.
+_PPLX_KEY = (os.environ.get("PERPLEXITY_API_KEY") or "").strip().strip('"').strip("'")
+_PPLX_BASE_URL = (os.environ.get("PERPLEXITY_BASE_URL") or "https://api.perplexity.ai/orchestrator/v1").strip()
+_PPLX_MODEL_BIG = (os.environ.get("PPLX_MODEL_BIG") or "openai/gpt-6-sol").strip()
+_PPLX_MODEL_SMALL = (os.environ.get("PPLX_MODEL_SMALL") or "openai/gpt-6-luna").strip()
+_PPLX_REASONING = (os.environ.get("PPLX_REASONING_EFFORT") or "low").strip().lower()
+try:
+    _PPLX_EXTRA_TOKENS = int(os.environ.get("PPLX_EXTRA_TOKENS") or "2000")
+except ValueError:
+    _PPLX_EXTRA_TOKENS = 2000
+
+
+def _pplx_model_for(name: str) -> str:
+    n = (name or "").strip()
+    if n == "gpt-4o-mini":
+        return _PPLX_MODEL_SMALL
+    if n == "gpt-4o":
+        return _PPLX_MODEL_BIG
+    return n  # already a Perplexity id like "openai/gpt-6-sol"
+
+
+class _PplxCompletions:
+    """Looks like client.chat.completions to the rest of server.py."""
+
+    def __init__(self, raw: AsyncOpenAI) -> None:
+        self._raw = raw
+
+    async def create(self, **kw):
+        kw["model"] = _pplx_model_for(kw.get("model", ""))
+        mt = kw.pop("max_tokens", None)
+        if mt is None:
+            mt = kw.pop("max_completion_tokens", None)
+        kw["max_completion_tokens"] = int(mt or 1000) + max(0, _PPLX_EXTRA_TOKENS)
+        if _PPLX_REASONING and _PPLX_REASONING != "default":
+            kw["reasoning_effort"] = _PPLX_REASONING
+        try:
+            return await self._raw.chat.completions.create(**kw)
+        except BadRequestError as e:
+            # Some models refuse reasoning_effort values or temperature=0.
+            # Drop those two optional settings and try exactly once more.
+            # Anything else (bad image, bad key) is raised as before.
+            dropped = [k for k in ("reasoning_effort", "temperature") if k in kw]
+            if not dropped:
+                raise
+            print(f"[pplx] 400 on {kw.get('model')} ({str(e)[:160]}); retrying without {dropped}")
+            for k in dropped:
+                kw.pop(k, None)
+            return await self._raw.chat.completions.create(**kw)
+
+
+class _PplxChat:
+    def __init__(self, raw: AsyncOpenAI) -> None:
+        self.completions = _PplxCompletions(raw)
+
+
+class _PerplexityClient:
+    """Drop-in stand-in for AsyncOpenAI that talks to Perplexity."""
+
+    provider = "perplexity"
+
+    def __init__(self, api_key: str) -> None:
+        self._raw = AsyncOpenAI(api_key=api_key, base_url=_PPLX_BASE_URL, timeout=150.0)
+        self.chat = _PplxChat(self._raw)
+
+
+if _PPLX_KEY:
+    client = _PerplexityClient(_PPLX_KEY)
+    client_b = None  # one Perplexity account, no second-key load balancing
+    print(f"[AI] v26.21.0 using PERPLEXITY ({_PPLX_MODEL_BIG} / {_PPLX_MODEL_SMALL}, reasoning={_PPLX_REASONING})")
+else:
+    print("[AI] v26.21.0 PERPLEXITY_API_KEY not set -> using OpenAI keys (same as v26.20.0)")
+
+AI_PROVIDER = "perplexity" if _PPLX_KEY else "openai"
+# True when ANY AI key is configured (used by the "no key" guards below).
+_AI_KEY = _PPLX_KEY or _OPENAI_KEY
+client_a = client  # v26.21.0: re-point A at Perplexity when that key is set
 
 # Live count of in-flight builds bound to each client. Used by pick_client()
 # to always route new builds to the client with the fewer active builds.
@@ -942,7 +1040,8 @@ def _openai_failure_count_recent() -> int:
 # complete within this budget or we abandon it (and the retry loop
 # decides whether to try again). Prevents ONE stuck call from pinning
 # the CPU for 15 minutes waiting on OpenAI to reply.
-_OPENAI_PER_ATTEMPT_TIMEOUT_SEC = 60.0
+# v26.21.0: thinking models are slower, so allow 150s per try on Perplexity.
+_OPENAI_PER_ATTEMPT_TIMEOUT_SEC = 150.0 if _PPLX_KEY else 60.0
 
 
 async def _openai_with_retry(coro_factory, *, max_attempts: int = 4, op_name: str = "openai"):
@@ -3044,7 +3143,7 @@ async def extract_seller_groups(image_bytes: bytes, media_type: str) -> List[Dic
 
     Empty list if no boxed numbers found.
     """
-    if not _OPENAI_KEY:
+    if not _AI_KEY:
         return []
     try:
         b64 = base64.standard_b64encode(image_bytes).decode("utf-8")
@@ -3124,7 +3223,7 @@ async def extract_seller_number(image_bytes: bytes, media_type: str) -> str:
 
     Returns the ID (uppercase, e.g. '2860' or 'AA1234'), or '' if none found.
     """
-    if not _OPENAI_KEY:
+    if not _AI_KEY:
         return ""
     try:
         b64 = base64.standard_b64encode(image_bytes).decode("utf-8")
@@ -3618,7 +3717,7 @@ async def jnj_match_photos(
             elif divider_score >= 850:
                 # Skip AI call — unambiguously a divider. Score alone decides.
                 pass
-            elif ai_thumb_b64 and _OPENAI_KEY:
+            elif ai_thumb_b64 and _AI_KEY:
                 try:
                     resp = await _openai_with_retry(
                         lambda: _current_client.get().chat.completions.create(
@@ -3781,7 +3880,11 @@ async def jnj_diag():
         "recent_openai_failures": _openai_failure_count_recent(),
         "failure_threshold": _OPENAI_FAILURE_THRESHOLD,
         "python_version": _sys.version.split()[0],
-        "build_id": "2026-11-11-v26.20.0-retype-plus-bnb",
+        "build_id": "2026-12-07-v26.21.0-perplexity-ai",
+        "ai_provider": AI_PROVIDER,
+        "has_perplexity_key": bool(_PPLX_KEY),
+        "pplx_model_big": _PPLX_MODEL_BIG if _PPLX_KEY else "",
+        "pplx_model_small": _PPLX_MODEL_SMALL if _PPLX_KEY else "",
         "bnb_drive_configured": bnb_drive_configured(),
     })
 
@@ -3810,7 +3913,7 @@ async def jnj_resolve_maybe(
     # Cap to 3 neighbors to keep the call cheap.
     neighbors = [n for n in neighbors if n][:3]
 
-    if not _OPENAI_KEY:
+    if not _AI_KEY:
         return JSONResponse({"is_item": True})
 
     content: List[Dict] = [
@@ -3884,7 +3987,7 @@ async def jnj_verify_assignment(
     if not photo_b64 or not current_item_desc:
         return JSONResponse({"verdict": "current"})
 
-    if not _OPENAI_KEY:
+    if not _AI_KEY:
         return JSONResponse({"verdict": "current"})
 
     # If there's no next item to compare against, no point checking — keep it.

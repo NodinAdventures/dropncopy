@@ -10,7 +10,7 @@
 const PASSWORD = "LunchTime";
 // Deploy marker — bump when shipping a new build. Visible in the footer so
 // you can verify the browser is running the latest code without opening devtools.
-const BUILD_ID = "2026-11-11-v26.20.0-retype-plus-bnb";
+const BUILD_ID = "2026-12-07-v26.21.0-perplexity-ai";
 
 // v24: capture EVERYTHING that happens during a build so we can see
 // silent failures. Wraps console.log/warn/error and fetch, and keeps
@@ -54,7 +54,7 @@ window.fetch = async (...args) => {
     throw err;
   }
 };
-jnjLog("BOOT", "v26.20.0 boot. BUILD_ID:", "2026-11-11-v26.20.0-retype-plus-bnb");
+jnjLog("BOOT", "v26.21.0 boot. BUILD_ID:", "2026-12-07-v26.21.0-perplexity-ai");
 const STORAGE_KEY = "retype_entries_v1";
 const AUTH_KEY = "retype_authed_v1";
 
@@ -1806,7 +1806,7 @@ try {
   const badge = document.createElement("div");
   badge.id = "buildIdBadge";
   badge.style.cssText = "position:fixed;bottom:8px;right:8px;z-index:9998;background:rgba(0,0,0,0.75);color:#7fff9f;padding:6px 10px;border-radius:6px;font-size:11px;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-weight:600;letter-spacing:0.02em;pointer-events:none;box-shadow:0 2px 8px rgba(0,0,0,0.3);";
-  badge.textContent = `v26.20.0 · ${BUILD_ID}`;
+  badge.textContent = `v26.21.0 · ${BUILD_ID}`;
   // v24: clicking the badge opens the debug log overlay — same as the error
   // banner button, but lets the user check the log even when things went
   // "fine" (e.g. build ran but nothing happened afterward).
@@ -1870,10 +1870,12 @@ try {
       const a = Number(j.key_a_active_builds || 0);
       const b = Number(j.key_b_active_builds || 0);
       const lbOn = Boolean(j.load_balancer_enabled);
-      if (lbOn) {
-        badge.textContent = `v26.20.0 · A:${a} B:${b}`;
+      if (j.ai_provider === "perplexity") {
+        badge.textContent = `v26.21.0 · Perplexity AI · A:${a}`;
+      } else if (lbOn) {
+        badge.textContent = `v26.21.0 · OpenAI · A:${a} B:${b}`;
       } else {
-        badge.textContent = `v26.20.0 · A:${a} (single key)`;
+        badge.textContent = `v26.21.0 · OpenAI · A:${a} (single key)`;
       }
     } catch {}
   }
