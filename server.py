@@ -167,6 +167,15 @@ def _center_crop(gray, frac: float):
         return gray
 
 
+# v26.24.3: second, full-size read for gray photos that might be a small
+# divider card. Render env QR_SMALL_CARD_PASS=0 turns it off.
+_SMALL_CARD_PASS = os.environ.get("QR_SMALL_CARD_PASS", "1").strip() not in ("0", "false", "no", "off")
+try:
+    _SMALL_CARD_MAX_SAT = float(os.environ.get("QR_SMALL_CARD_MAX_SAT", "25"))
+except Exception:
+    _SMALL_CARD_MAX_SAT = 25.0
+
+
 def detect_divider_qr(raw_bytes: bytes) -> bool:
     """Return True if this photo contains the printable DIVIDER card.
 
@@ -218,6 +227,27 @@ def detect_divider_qr(raw_bytes: bytes) -> bool:
                 work2.thumbnail((1600, 1600))
                 gray2 = np.array(work2.convert("L"))
                 work2.close()
+            # v26.24.3: SMALL-CARD PASS prep. A divider card shot from far
+            # away is too small to read at 500px, so it turned into a fake
+            # one-photo lot (Ashley: file 11 099 / 11 100). Card photos are
+            # gray (black and white card on a gray table), so we only keep
+            # a full-size copy for photos with almost no color. Item photos
+            # with color never pay for the extra read.
+            gray_full = None
+            if _SMALL_CARD_PASS:
+                try:
+                    tiny = rgb.copy()
+                    tiny.thumbnail((160, 160))
+                    sat = float(np.array(tiny.convert("HSV"))[..., 1].mean())
+                    tiny.close()
+                    if sat < _SMALL_CARD_MAX_SAT:
+                        full = rgb.copy()
+                        full.thumbnail((1200, 1200))
+                        gray_full = np.array(full.convert("L"))
+                        full.close()
+                except Exception as e:
+                    print(f"QR small-card prep failed: {type(e).__name__}: {e}", flush=True)
+                    gray_full = None
             rgb.close()
 
         # v26.17: Full-frame WeChat + stock on the downsampled 500px image.
@@ -297,6 +327,23 @@ def detect_divider_qr(raw_bytes: bytes) -> bool:
         # OpenCV QR detector without a real QR present. Passes 1-7 already
         # detected the real 50 dividers correctly. Pass 8 stays in the
         # code for future refinement but is gated off.
+        # v26.24.3: SMALL-CARD PASS. Only for gray photos (see prep above).
+        # Still needs a REAL read of the DROPNCOPY-DIVIDER text, so an item
+        # photo can never be turned into a divider by this pass. Tested on
+        # FILE 47: 128 gray item photos, 0 mistaken for cards.
+        if gray_full is not None:
+            try:
+                attempts = [gray_full]
+                c = _center_crop(gray_full, 0.5)
+                attempts.append(cv2.resize(c, None, fx=2, fy=2, interpolation=cv2.INTER_CUBIC))
+                for arr in attempts:
+                    for decode in (_wechat_decode, _stock_decode):
+                        if _hits_divider(decode(arr)):
+                            print("QR-DEBUG: small card read on full-size pass", flush=True)
+                            return True
+            except Exception as e:
+                print(f"QR small-card pass failed: {type(e).__name__}: {e}", flush=True)
+
         _PASS_8_ENABLED = False
         if _PASS_8_ENABLED:
             try:
@@ -3927,7 +3974,7 @@ async def jnj_diag():
         "recent_openai_failures": _openai_failure_count_recent(),
         "failure_threshold": _OPENAI_FAILURE_THRESHOLD,
         "python_version": _sys.version.split()[0],
-        "build_id": "2026-12-07-v26.23.0-photo-links",
+        "build_id": "2026-12-07-v26.24.3-small-card",
         "ai_provider": AI_PROVIDER,
         "has_perplexity_key": bool(_PPLX_KEY),
         "pplx_model_big": _PPLX_MODEL_BIG if _PPLX_KEY else "",
@@ -4858,6 +4905,76 @@ async def bnb_check(
     return JSONResponse({"flags": flags, "missing_rows": missing, "checked": len(rows)})
 
 
+# ---------------- v26.24.0: AI fills in missing divider cards ----------------
+# Only used when a sale has FEWER photo groups than lots (a divider card was
+# forgotten or could not be read). The browser sends one QR group at a time
+# (the photos between two cards, in order) plus the next few lot
+# descriptions. The AI says where a different item starts. It never removes
+# or reorders photos; the browser decides which breaks to use and flags them.
+_BNB_SPLIT_PROMPT = (
+    "These photos were taken IN ORDER at an auction intake. A printed divider card is supposed to be "
+    "photographed between lots, but some cards were forgotten, so this run of photos may show MORE THAN "
+    "ONE lot back to back.\n"
+    "Below are the lots that could be in these photos, in sheet order. The first photo belongs to one of "
+    "the first lots on the list. Several photos of the SAME item (different angles, close-ups, labels, "
+    "the bottom, the box) are ONE lot.\n"
+    "Find every photo where a DIFFERENT lot starts. Only mark a break when the photo clearly shows a "
+    "different item or group of items than the photo before it. Ignore any watermark text.\n"
+    "Reply with JSON only: {\"breaks\": [{\"photo\": <number of the FIRST photo of the new lot, 2 or "
+    "more>, \"confidence\": <0-100>, \"reason\": \"<few words>\"}]}. "
+    "Use {\"breaks\": []} if every photo shows the same lot.\n\nLOTS:\n"
+)
+
+
+@app.post("/api/bnb-split-gaps")
+async def bnb_split_gaps(
+    lots_json: str = Form(...),
+    photos: List[UploadFile] = File([]),
+):
+    try:
+        lots = json.loads(lots_json)
+        if not isinstance(lots, list):
+            raise ValueError("lots_json must be a list")
+    except Exception as e:
+        raise HTTPException(400, f"bad lots_json: {e}")
+    if not _AI_KEY:
+        raise HTTPException(503, "No AI key is set on the server.")
+    photos = photos[:30]
+    if len(photos) < 2:
+        return JSONResponse({"breaks": []})
+    lines = [f"- LOT {l.get('lot', '')}: {str(l.get('description', ''))[:200]}" for l in lots[:8]]
+    content: List[Dict[str, Any]] = [{"type": "text", "text": _BNB_SPLIT_PROMPT + "\n".join(lines)}]
+    for i, ph in enumerate(photos, start=1):
+        pb, mt = _bnb_shrink_for_check(await ph.read(), max_side=512)
+        b64 = base64.standard_b64encode(pb).decode("utf-8")
+        content.append({"type": "text", "text": f"PHOTO {i}"})
+        content.append({"type": "image_url", "image_url": {"url": f"data:{mt};base64,{b64}", "detail": "low"}})
+    async with bind_client_for_build():
+        resp = await _openai_with_retry(
+            lambda: _current_client.get().chat.completions.create(
+                model="gpt-4o",
+                messages=[{"role": "user", "content": content}],
+                max_tokens=800,
+                response_format={"type": "json_object"},
+            ),
+            op_name="bnb_split_gaps",
+        )
+    out = _bnb_check_parse(resp.choices[0].message.content or "")
+    breaks: List[Dict[str, Any]] = []
+    seen = set()
+    for b in out.get("breaks") or []:
+        try:
+            n = int(b.get("photo"))
+            c = max(0, min(100, int(float(b.get("confidence", 0)))))
+        except Exception:
+            continue
+        if 2 <= n <= len(photos) and n not in seen:
+            seen.add(n)
+            breaks.append({"photo": n, "confidence": c, "reason": str(b.get("reason") or "")[:120]})
+    breaks.sort(key=lambda x: x["photo"])
+    return JSONResponse({"breaks": breaks})
+
+
 @app.get("/api/bnb-sales")
 async def bnb_sales():
     """Read-only: list the current sales + category IDs from BNB's public
@@ -5278,7 +5395,7 @@ async def bnb_zip(
             if not row["ID Code"]:
                 check.append(f"{lot}: no ID Code (the highlighted number at the top of the sheet).")
             # v26.22.0: notes from the AI mistake check (flag only, nothing changed).
-            for note in (it.get("_ai_check") or [])[:5]:
+            for note in ((it.get("_ai_split") or []) + (it.get("_ai_check") or []))[:6]:
                 check.append(f"{lot}: AI check - {str(note)[:240]}")
             rows.append(row)
             lot_files.append(saved)
