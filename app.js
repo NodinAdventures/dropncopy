@@ -10,7 +10,7 @@
 const PASSWORD = "LunchTime";
 // Deploy marker — bump when shipping a new build. Visible in the footer so
 // you can verify the browser is running the latest code without opening devtools.
-const BUILD_ID = "2026-12-07-v26.22.0-ai-check";
+const BUILD_ID = "2026-12-07-v26.22.1-rate-limit-zip";
 
 // v24: capture EVERYTHING that happens during a build so we can see
 // silent failures. Wraps console.log/warn/error and fetch, and keeps
@@ -54,7 +54,7 @@ window.fetch = async (...args) => {
     throw err;
   }
 };
-jnjLog("BOOT", "v26.22.0 boot. BUILD_ID:", "2026-12-07-v26.22.0-ai-check");
+jnjLog("BOOT", "v26.22.1 boot. BUILD_ID:", "2026-12-07-v26.22.1-rate-limit-zip");
 const STORAGE_KEY = "retype_entries_v1";
 const AUTH_KEY = "retype_authed_v1";
 
@@ -1572,10 +1572,54 @@ async function jnjExpandZip(zipFile) {
       if (isPdf) sheets.push(file);
       else photos.push(file);
     }
-    return { photos, sheets };
+    return { photos, sheets, entries: entries.length };
   } catch (err) {
     console.warn("Failed to unzip", zipFile.name, err);
+    window.__jnjLastZipErr = String((err && err.message) || err || "unknown error").slice(0, 160);
     return null;
+  }
+}
+
+/* v26.22.1: if the zip helper (JSZip) did not load from the first web
+   address (slow phone signal, blocked CDN), try two backup addresses
+   before giving up. Before this, a missed load meant the zip was quietly
+   skipped and the panel said "Still need: at least 1 photo". */
+function jnjLoadScript(url) {
+  return new Promise((resolve) => {
+    const s = document.createElement("script");
+    s.src = url;
+    s.onload = () => resolve(true);
+    s.onerror = () => resolve(false);
+    document.head.appendChild(s);
+  });
+}
+async function jnjEnsureJSZip() {
+  if (typeof JSZip !== "undefined") return true;
+  const backups = [
+    "https://unpkg.com/jszip@3.10.1/dist/jszip.min.js",
+    "https://cdnjs.cloudflare.com/ajax/libs/jszip/3.10.1/jszip.min.js",
+  ];
+  for (const url of backups) {
+    await jnjLoadScript(url);
+    if (typeof JSZip !== "undefined") return true;
+  }
+  return false;
+}
+
+/* v26.22.1: a zip problem now shows the red box (stays up until closed)
+   instead of a 2-second popup that was easy to miss. */
+function jnjReportZipProblems(zipReports) {
+  const bad = zipReports.filter(r => !r.ok);
+  const empty = zipReports.filter(r => r.ok && !r.photos && !r.sheets);
+  const lines = [];
+  for (const r of bad) {
+    lines.push(`Couldn't open the zip "${r.name}"${r.err ? " (" + r.err + ")" : ""}. Try unzipping it on the computer and adding the photos from the folder.`);
+  }
+  for (const r of empty) {
+    lines.push(`The zip "${r.name}" opened but no photos were found inside (${r.entries || 0} files in it).`);
+  }
+  if (lines.length && typeof jnjShowErrorBanner === "function") {
+    jnjShowErrorBanner(lines.join(" "));
   }
 }
 
@@ -1587,14 +1631,14 @@ async function jnjExpandFileListZips(files) {
     if (isZipFile(f)) {
       const expanded = await jnjExpandZip(f);
       if (!expanded) {
-        zipReports.push({ name: f.name, ok: false });
+        zipReports.push({ name: f.name, ok: false, err: typeof JSZip === "undefined" ? "zip helper didn't load" : (window.__jnjLastZipErr || "") });
         continue;
       }
       // Push extracted photos + sheets as first-class files so the caller's
       // existing PDF-vs-image split logic classifies them normally.
       for (const p of expanded.photos) out.push(p);
       for (const s of expanded.sheets) out.push(s);
-      zipReports.push({ name: f.name, ok: true, photos: expanded.photos.length, sheets: expanded.sheets.length });
+      zipReports.push({ name: f.name, ok: true, photos: expanded.photos.length, sheets: expanded.sheets.length, entries: expanded.entries || 0 });
     } else {
       out.push(f);
     }
@@ -1727,7 +1771,8 @@ async function jnjIngestPhotos(fileList) {
   let working = raw;
   let zipReports = [];
   if (hasZip) {
-    if (typeof JSZip === "undefined") {
+    if (!(await jnjEnsureJSZip())) {
+      jnjShowErrorBanner("Couldn't load the unzip helper on this device. Unzip the photos on the computer first, then add them from the folder.");
       toast("Can't unzip — offline or blocked. Please unzip on your computer first.");
       return;
     }
@@ -1754,6 +1799,7 @@ async function jnjIngestPhotos(fileList) {
     }
   }
   jnjRenderStaged();
+  jnjReportZipProblems(zipReports);
   if (zipReports.length) {
     const okZips = zipReports.filter(r => r.ok);
     const badZips = zipReports.filter(r => !r.ok);
@@ -1889,7 +1935,8 @@ jnjDropZone.addEventListener("drop", async (e) => {
   // and sheets packed in a zip land in the right buckets automatically.
   let zipReports = [];
   if (files.some(isZipFile)) {
-    if (typeof JSZip === "undefined") {
+    if (!(await jnjEnsureJSZip())) {
+      jnjShowErrorBanner("Couldn't load the unzip helper on this device. Unzip the photos on the computer first, then add them from the folder.");
       toast("Can't unzip — offline or blocked. Please unzip on your computer first.");
       return;
     }
@@ -1917,6 +1964,7 @@ jnjDropZone.addEventListener("drop", async (e) => {
     }
   }
   jnjRenderStaged();
+  jnjReportZipProblems(zipReports);
   // Always confirm how many photos landed — makes silent losses obvious.
   const total = files.length;
   const staged = jnjStaged.photos.length;
@@ -1970,7 +2018,7 @@ try {
   const badge = document.createElement("div");
   badge.id = "buildIdBadge";
   badge.style.cssText = "position:fixed;bottom:8px;right:8px;z-index:9998;background:rgba(0,0,0,0.75);color:#7fff9f;padding:6px 10px;border-radius:6px;font-size:11px;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-weight:600;letter-spacing:0.02em;pointer-events:none;box-shadow:0 2px 8px rgba(0,0,0,0.3);";
-  badge.textContent = `v26.22.0 · ${BUILD_ID}`;
+  badge.textContent = `v26.22.1 · ${BUILD_ID}`;
   // v24: clicking the badge opens the debug log overlay — same as the error
   // banner button, but lets the user check the log even when things went
   // "fine" (e.g. build ran but nothing happened afterward).
@@ -2035,11 +2083,11 @@ try {
       const b = Number(j.key_b_active_builds || 0);
       const lbOn = Boolean(j.load_balancer_enabled);
       if (j.ai_provider === "perplexity") {
-        badge.textContent = `v26.22.0 · Perplexity AI · A:${a}`;
+        badge.textContent = `v26.22.1 · Perplexity AI · A:${a}`;
       } else if (lbOn) {
-        badge.textContent = `v26.22.0 · OpenAI · A:${a} B:${b}`;
+        badge.textContent = `v26.22.1 · OpenAI · A:${a} B:${b}`;
       } else {
-        badge.textContent = `v26.22.0 · OpenAI · A:${a} (single key)`;
+        badge.textContent = `v26.22.1 · OpenAI · A:${a} (single key)`;
       }
     } catch {}
   }

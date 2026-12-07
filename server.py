@@ -10,6 +10,7 @@ import base64
 import csv
 import io
 import json
+import random
 import re
 import shutil
 import tempfile
@@ -433,11 +434,57 @@ def _pplx_model_for(name: str) -> str:
     return n  # already a Perplexity id like "openai/gpt-6-sol"
 
 
+# v26.22.1: Perplexity allows only 3 requests per second on this account
+# (tier 1, shared by every call the app makes). A sale build fires many
+# calls at once, so Perplexity answered "429 request rate limit exceeded"
+# and the build stopped. This gate spaces out request STARTS (default 2.5
+# per second) so we stay under the limit. It does not change any prompt,
+# model, photo, or result - it only makes calls wait their turn.
+try:
+    _PPLX_QPS = float(os.environ.get("PPLX_QPS") or "2.5")
+except ValueError:
+    _PPLX_QPS = 2.5
+_PPLX_QPS = max(0.2, _PPLX_QPS)
+_pplx_gate_lock = asyncio.Lock()
+_pplx_last_start = 0.0
+
+
+async def _pplx_gate() -> None:
+    global _pplx_last_start
+    async with _pplx_gate_lock:
+        loop = asyncio.get_running_loop()
+        wait = _pplx_last_start + (1.0 / _PPLX_QPS) - loop.time()
+        if wait > 0:
+            await asyncio.sleep(wait)
+        _pplx_last_start = loop.time()
+
+
 class _PplxCompletions:
     """Looks like client.chat.completions to the rest of server.py."""
 
     def __init__(self, raw: AsyncOpenAI) -> None:
         self._raw = raw
+
+    async def _send(self, kw):
+        # v26.22.1: wait for a free slot, and if Perplexity still says
+        # "slow down" (429), wait the second it asks for and try again.
+        for attempt in range(8):
+            await _pplx_gate()
+            try:
+                return await self._raw.chat.completions.create(**kw)
+            except RateLimitError as e:
+                if attempt >= 7:
+                    raise
+                wait = 1.0
+                try:
+                    ra = e.response.headers.get("retry-after")
+                    if ra:
+                        wait = max(1.0, min(float(ra), 20.0))
+                except Exception:
+                    pass
+                wait += random.uniform(0, 0.8) + attempt * 0.5
+                print(f"[pplx] 429 ({str(e)[:80]}); waiting {wait:.1f}s, try {attempt + 2}/8")
+                await asyncio.sleep(wait)
 
     async def create(self, **kw):
         kw["model"] = _pplx_model_for(kw.get("model", ""))
@@ -448,7 +495,7 @@ class _PplxCompletions:
         if _PPLX_REASONING and _PPLX_REASONING != "default":
             kw["reasoning_effort"] = _PPLX_REASONING
         try:
-            return await self._raw.chat.completions.create(**kw)
+            return await self._send(kw)
         except BadRequestError as e:
             # Some models refuse reasoning_effort values or temperature=0.
             # Drop those two optional settings and try exactly once more.
@@ -459,7 +506,7 @@ class _PplxCompletions:
             print(f"[pplx] 400 on {kw.get('model')} ({str(e)[:160]}); retrying without {dropped}")
             for k in dropped:
                 kw.pop(k, None)
-            return await self._raw.chat.completions.create(**kw)
+            return await self._send(kw)
 
 
 class _PplxChat:
@@ -3880,7 +3927,7 @@ async def jnj_diag():
         "recent_openai_failures": _openai_failure_count_recent(),
         "failure_threshold": _OPENAI_FAILURE_THRESHOLD,
         "python_version": _sys.version.split()[0],
-        "build_id": "2026-12-07-v26.22.0-ai-check",
+        "build_id": "2026-12-07-v26.22.1-rate-limit-zip",
         "ai_provider": AI_PROVIDER,
         "has_perplexity_key": bool(_PPLX_KEY),
         "pplx_model_big": _PPLX_MODEL_BIG if _PPLX_KEY else "",
